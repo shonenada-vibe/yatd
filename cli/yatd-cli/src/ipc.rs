@@ -1,0 +1,769 @@
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{broadcast, Mutex};
+use yatd_core::{
+    resolve_auth, runtime_dir, LocalConfig, LocalStore, NotionHttp,
+    NotionTransport, NtnCli, Planner, ResolvedAuth, StoreSnapshot, SyncEngine, TaskChange,
+    TaskDate, TaskStatus, TodoTask,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum RpcRequest {
+    Ping,
+    Snapshot,
+    Subscribe,
+    Sync {
+        #[serde(default)]
+        force_full: bool,
+    },
+    CreateTask {
+        task: TodoTask,
+    },
+    UpdateTask {
+        task_id: String,
+        changes: Vec<TaskChange>,
+    },
+    CompleteTask {
+        task_id: String,
+    },
+    ReopenTask {
+        task_id: String,
+    },
+    StartTask {
+        task_id: String,
+    },
+    SliceTask {
+        parent_id: String,
+        title: String,
+    },
+    CarryOver {
+        task_id: String,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RpcMessage {
+    Ok {
+        snapshot: Option<StoreSnapshot>,
+        task: Option<TodoTask>,
+        message: Option<String>,
+    },
+    Err {
+        error: String,
+    },
+    Event {
+        snapshot: StoreSnapshot,
+    },
+}
+
+pub fn build_transport_from_auth(auth: &ResolvedAuth) -> Arc<dyn NotionTransport> {
+    match auth {
+        ResolvedAuth::Token(tok) => Arc::new(NotionHttp::new(tok.clone())),
+        ResolvedAuth::NtnCli(exe) => Arc::new(NtnCli::new(exe.clone())),
+    }
+}
+
+pub fn build_transport(cfg: &LocalConfig) -> Option<Arc<dyn NotionTransport>> {
+    resolve_auth(cfg).map(|a| build_transport_from_auth(&a))
+}
+
+#[cfg(unix)]
+pub fn socket_path(rt_dir: &Path) -> PathBuf {
+    rt_dir.join("ipc.sock")
+}
+
+#[cfg(windows)]
+pub fn addr_file_path(rt_dir: &Path) -> PathBuf {
+    rt_dir.join("daemon.addr")
+}
+
+struct DaemonState {
+    dt_dir: PathBuf,
+    store: LocalStore,
+    sync_engine: Option<Arc<SyncEngine>>,
+    auth_fingerprint: Option<ResolvedAuth>,
+    sync_enabled: bool,
+}
+
+fn ensure_sync_engine(guard: &mut DaemonState, cfg_dir: &Path) -> Option<Arc<SyncEngine>> {
+    if !guard.sync_enabled {
+        return None;
+    }
+    let cfg = LocalConfig::load(cfg_dir).unwrap_or_default();
+    let current_auth = resolve_auth(&cfg);
+    if current_auth != guard.auth_fingerprint || guard.sync_engine.is_none() {
+        guard.sync_engine = current_auth
+            .as_ref()
+            .map(|auth| Arc::new(SyncEngine::new(build_transport_from_auth(auth))));
+        guard.auth_fingerprint = current_auth;
+    }
+    guard.sync_engine.clone()
+}
+
+pub struct DaemonHub {
+    state: Arc<Mutex<DaemonState>>,
+    tx: broadcast::Sender<StoreSnapshot>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    cfg_dir: PathBuf,
+}
+
+impl DaemonHub {
+    pub fn new(cfg_dir: PathBuf, dt_dir: PathBuf, sync_enabled: bool) -> Result<Self> {
+        let store = LocalStore::load(&dt_dir)?;
+        let state = Arc::new(Mutex::new(DaemonState {
+            dt_dir,
+            store,
+            sync_engine: None,
+            auth_fingerprint: None,
+            sync_enabled,
+        }));
+        let (tx, _rx) = broadcast::channel::<StoreSnapshot>(64);
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        Ok(Self {
+            state,
+            tx,
+            shutdown_tx,
+            cfg_dir,
+        })
+    }
+
+    pub fn spawn_client<R, W>(&self, reader: R, writer: W) -> tokio::task::JoinHandle<Result<()>>
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let state = Arc::clone(&self.state);
+        let tx = self.tx.clone();
+        let stx = self.shutdown_tx.clone();
+        let cdir = self.cfg_dir.clone();
+        tokio::spawn(async move { handle_connection(reader, writer, state, tx, stx, cdir).await })
+    }
+}
+
+pub async fn run_daemon(rt_dir: PathBuf, cfg_dir: PathBuf, dt_dir: PathBuf) -> Result<()> {
+    run_daemon_with_sync(rt_dir, cfg_dir, dt_dir, true).await
+}
+
+pub async fn run_daemon_with_sync(
+    rt_dir: PathBuf,
+    cfg_dir: PathBuf,
+    dt_dir: PathBuf,
+    sync_enabled: bool,
+) -> Result<()> {
+    std::fs::create_dir_all(&rt_dir)?;
+    let cfg = LocalConfig::load(&cfg_dir).unwrap_or_default();
+    let hub = DaemonHub::new(cfg_dir.clone(), dt_dir, sync_enabled)?;
+    let initial_snapshot = {
+        let guard = hub.state.lock().await;
+        guard.store.snapshot.clone()
+    };
+    let mut shutdown_rx = hub.shutdown_tx.subscribe();
+
+    // Bind IPC socket immediately so clients/panes never wait on keychain or network init.
+    #[cfg(unix)]
+    let listener = {
+        use tokio::net::UnixListener;
+        let sock = socket_path(&rt_dir);
+        if sock.exists() {
+            let _ = std::fs::remove_file(&sock);
+        }
+        UnixListener::bind(&sock)
+            .with_context(|| format!("Binding daemon socket {}", sock.display()))?
+    };
+
+    #[cfg(windows)]
+    let listener = {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        std::fs::write(addr_file_path(&rt_dir), addr.to_string())?;
+        listener
+    };
+
+    // Background Notion sync loop (single poller shared by all Herdr panes and CLI callers).
+    if sync_enabled {
+        let state = Arc::clone(&hub.state);
+        let tx = hub.tx.clone();
+        let cfg_dir = cfg_dir.clone();
+        let poll_secs = cfg.poll_seconds.max(15);
+        let mut srx = hub.shutdown_tx.subscribe();
+
+        tokio::spawn(async move {
+            perform_daemon_sync(&state, &tx, &cfg_dir, false).await;
+
+            let mut tick_idx: u64 = 0;
+            loop {
+                tick_idx = tick_idx.wrapping_add(1);
+                let jitter = (tick_idx % 7) as i64 - 3;
+                let sleep_secs = (poll_secs as i64 + jitter).max(15) as u64;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {
+                        perform_daemon_sync(&state, &tx, &cfg_dir, false).await;
+                    }
+                    _ = srx.changed() => {
+                        if *srx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let _ = hub.tx.send(initial_snapshot);
+
+    #[cfg(unix)]
+    {
+        loop {
+            tokio::select! {
+                res = listener.accept() => {
+                    match res {
+                        Ok((stream, _)) => {
+                            let (r, w) = stream.into_split();
+                            hub.spawn_client(r, w);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(socket_path(&rt_dir));
+    }
+
+    #[cfg(windows)]
+    {
+        loop {
+            tokio::select! {
+                res = listener.accept() => {
+                    match res {
+                        Ok((stream, _)) => {
+                            let (r, w) = stream.into_split();
+                            hub.spawn_client(r, w);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(addr_file_path(&rt_dir));
+    }
+
+    Ok(())
+}
+
+async fn perform_daemon_sync(
+    state: &Arc<Mutex<DaemonState>>,
+    tx: &broadcast::Sender<StoreSnapshot>,
+    cfg_dir: &Path,
+    force_full: bool,
+) -> Option<String> {
+    let engine = {
+        let mut guard = state.lock().await;
+        if !guard.sync_enabled {
+            return None;
+        }
+        ensure_sync_engine(&mut guard, cfg_dir)
+    };
+
+    let Some(engine) = engine else {
+        return Some("Notion credentials not configured.".to_string());
+    };
+
+    let mut store_copy = {
+        let guard = state.lock().await;
+        LocalStore {
+            data_dir: guard.dt_dir.clone(),
+            snapshot: guard.store.snapshot.clone(),
+            queue: guard.store.queue.clone(),
+        }
+    };
+
+    let result = engine.sync(&mut store_copy, force_full).await;
+    let mut guard = state.lock().await;
+    let err_msg = match result {
+        Ok(()) => {
+            // Re-merge any new mutations queued while network sync ran
+            let extra_queue = guard.store.queue.clone();
+            guard.store.snapshot = store_copy.snapshot;
+            if guard.store.queue.len() > store_copy.queue.len() {
+                // Keep newly added mutations on top of flushed ones
+                guard.store.queue = extra_queue;
+            } else {
+                guard.store.queue = store_copy.queue;
+            }
+            guard.store.snapshot.pending_count = guard.store.queue.len();
+            let _ = guard.store.save();
+            None
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            guard.store.snapshot.last_error = Some(msg.clone());
+            let _ = guard.store.save();
+            Some(msg)
+        }
+    };
+    let _ = tx.send(guard.store.snapshot.clone());
+    err_msg
+}
+
+async fn handle_connection<R, W>(
+    reader: R,
+    mut writer: W,
+    state: Arc<Mutex<DaemonState>>,
+    tx: broadcast::Sender<StoreSnapshot>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    cfg_dir: PathBuf,
+) -> Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut lines = BufReader::new(reader).lines();
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let req: RpcRequest = match serde_json::from_str(&line) {
+            Ok(r) => r,
+            Err(e) => {
+                send_msg(&mut writer, &RpcMessage::Err { error: e.to_string() }).await?;
+                continue;
+            }
+        };
+
+        if matches!(req, RpcRequest::Subscribe) {
+            let snap = {
+                let guard = state.lock().await;
+                guard.store.snapshot.clone()
+            };
+            send_msg(&mut writer, &RpcMessage::Event { snapshot: snap }).await?;
+            let mut rx = tx.subscribe();
+            while let Ok(snap) = rx.recv().await {
+                if send_msg(&mut writer, &RpcMessage::Event { snapshot: snap })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+
+        let resp = dispatch_request(req, &state, &tx, &shutdown_tx, &cfg_dir).await;
+        send_msg(&mut writer, &resp).await?;
+    }
+    Ok(())
+}
+
+async fn dispatch_request(
+    req: RpcRequest,
+    state: &Arc<Mutex<DaemonState>>,
+    tx: &broadcast::Sender<StoreSnapshot>,
+    shutdown_tx: &tokio::sync::watch::Sender<bool>,
+    cfg_dir: &Path,
+) -> RpcMessage {
+    match req {
+        RpcRequest::Ping => RpcMessage::Ok {
+            snapshot: None,
+            task: None,
+            message: Some("pong".into()),
+        },
+        RpcRequest::Snapshot => {
+            let guard = state.lock().await;
+            RpcMessage::Ok {
+                snapshot: Some(guard.store.snapshot.clone()),
+                task: None,
+                message: None,
+            }
+        }
+        RpcRequest::Sync { force_full } => {
+            if let Some(err) = perform_daemon_sync(state, tx, cfg_dir, force_full).await {
+                return RpcMessage::Err { error: err };
+            }
+            let guard = state.lock().await;
+            RpcMessage::Ok {
+                snapshot: Some(guard.store.snapshot.clone()),
+                task: None,
+                message: None,
+            }
+        }
+        RpcRequest::CreateTask { task } => {
+            let created = {
+                let mut guard = state.lock().await;
+                let created = guard.store.enqueue_create(task);
+                let _ = tx.send(guard.store.snapshot.clone());
+                created
+            };
+            trigger_background_flush(state, tx, cfg_dir);
+            let guard = state.lock().await;
+            RpcMessage::Ok {
+                snapshot: Some(guard.store.snapshot.clone()),
+                task: Some(created),
+                message: None,
+            }
+        }
+        RpcRequest::UpdateTask { task_id, changes } => {
+            let updated = {
+                let mut guard = state.lock().await;
+                let updated = guard.store.enqueue_update(&task_id, changes);
+                let _ = tx.send(guard.store.snapshot.clone());
+                updated
+            };
+            trigger_background_flush(state, tx, cfg_dir);
+            let guard = state.lock().await;
+            match updated {
+                Some(t) => RpcMessage::Ok {
+                    snapshot: Some(guard.store.snapshot.clone()),
+                    task: Some(t),
+                    message: None,
+                },
+                None => RpcMessage::Err {
+                    error: format!("Task not found: {task_id}"),
+                },
+            }
+        }
+        RpcRequest::CompleteTask { task_id } => {
+            let now = Utc::now();
+            let updated = {
+                let mut guard = state.lock().await;
+                let target = guard.store.find_task_by_ref(&task_id);
+                let Some(task) = target else {
+                    return RpcMessage::Err {
+                        error: format!("Task not found: {task_id}"),
+                    };
+                };
+                let changes = task.complete_changes(now);
+                let updated = guard.store.enqueue_update(&task.id, changes);
+                let day_start = guard.store.snapshot.settings.day_start_hour.unwrap_or(4);
+                let planner = Planner::new(day_start);
+                if let Some(next) = planner.next_instance(&task, now) {
+                    let existing: Vec<TodoTask> = guard
+                        .store
+                        .snapshot
+                        .open
+                        .iter()
+                        .filter(|t| t.title == next.title)
+                        .cloned()
+                        .collect();
+                    if !planner.already_scheduled(&next, &existing) {
+                        guard.store.enqueue_create(next);
+                    }
+                }
+                let _ = tx.send(guard.store.snapshot.clone());
+                updated
+            };
+            trigger_background_flush(state, tx, cfg_dir);
+            let guard = state.lock().await;
+            RpcMessage::Ok {
+                snapshot: Some(guard.store.snapshot.clone()),
+                task: updated,
+                message: None,
+            }
+        }
+        RpcRequest::ReopenTask { task_id } => {
+            let updated = {
+                let mut guard = state.lock().await;
+                let Some(task) = guard.store.find_task_by_ref(&task_id) else {
+                    return RpcMessage::Err {
+                        error: format!("Task not found: {task_id}"),
+                    };
+                };
+                let changes = task.reopen_changes();
+                let updated = guard.store.enqueue_update(&task.id, changes);
+                let _ = tx.send(guard.store.snapshot.clone());
+                updated
+            };
+            trigger_background_flush(state, tx, cfg_dir);
+            let guard = state.lock().await;
+            RpcMessage::Ok {
+                snapshot: Some(guard.store.snapshot.clone()),
+                task: updated,
+                message: None,
+            }
+        }
+        RpcRequest::StartTask { task_id } => {
+            let now = Utc::now();
+            let updated = {
+                let mut guard = state.lock().await;
+                let Some(task) = guard.store.find_task_by_ref(&task_id) else {
+                    return RpcMessage::Err {
+                        error: format!("Task not found: {task_id}"),
+                    };
+                };
+                let changes = task.start_changes(now);
+                let updated = if changes.is_empty() {
+                    Some(task)
+                } else {
+                    guard.store.enqueue_update(&task.id, changes)
+                };
+                let _ = tx.send(guard.store.snapshot.clone());
+                updated
+            };
+            trigger_background_flush(state, tx, cfg_dir);
+            let guard = state.lock().await;
+            RpcMessage::Ok {
+                snapshot: Some(guard.store.snapshot.clone()),
+                task: updated,
+                message: None,
+            }
+        }
+        RpcRequest::SliceTask { parent_id, title } => {
+            let created = {
+                let mut guard = state.lock().await;
+                let Some(parent) = guard.store.find_task_by_ref(&parent_id) else {
+                    return RpcMessage::Err {
+                        error: format!("Parent task not found: {parent_id}"),
+                    };
+                };
+                let day_start = guard.store.snapshot.settings.day_start_hour.unwrap_or(4);
+                let today = Planner::new(day_start).today_date(Utc::now());
+                let draft = SyncEngine::build_slice_draft(&parent, &title, today);
+                let created = guard.store.enqueue_create(draft);
+                let _ = tx.send(guard.store.snapshot.clone());
+                created
+            };
+            trigger_background_flush(state, tx, cfg_dir);
+            let guard = state.lock().await;
+            RpcMessage::Ok {
+                snapshot: Some(guard.store.snapshot.clone()),
+                task: Some(created),
+                message: None,
+            }
+        }
+        RpcRequest::CarryOver { task_id } => {
+            let updated = {
+                let mut guard = state.lock().await;
+                let Some(task) = guard.store.find_task_by_ref(&task_id) else {
+                    return RpcMessage::Err {
+                        error: format!("Task not found: {task_id}"),
+                    };
+                };
+                let day_start = guard.store.snapshot.settings.day_start_hour.unwrap_or(4);
+                let today = Planner::new(day_start).today_date(Utc::now());
+                let changes = vec![
+                    TaskChange::Date(Some(TaskDate::all_day_local(today))),
+                    TaskChange::Status(if task.started_at.is_some() {
+                        TaskStatus::Started
+                    } else {
+                        TaskStatus::Ready
+                    }),
+                ];
+                let updated = guard.store.enqueue_update(&task.id, changes);
+                let _ = tx.send(guard.store.snapshot.clone());
+                updated
+            };
+            trigger_background_flush(state, tx, cfg_dir);
+            let guard = state.lock().await;
+            RpcMessage::Ok {
+                snapshot: Some(guard.store.snapshot.clone()),
+                task: updated,
+                message: None,
+            }
+        }
+        RpcRequest::Shutdown => {
+            let _ = shutdown_tx.send(true);
+            RpcMessage::Ok {
+                snapshot: None,
+                task: None,
+                message: Some("shutting down".into()),
+            }
+        }
+        RpcRequest::Subscribe => RpcMessage::Err {
+            error: "Subscribe already handled".into(),
+        },
+    }
+}
+
+fn trigger_background_flush(
+    state: &Arc<Mutex<DaemonState>>,
+    tx: &broadcast::Sender<StoreSnapshot>,
+    cfg_dir: &Path,
+) {
+    let state = Arc::clone(state);
+    let tx = tx.clone();
+    let cfg_dir = cfg_dir.to_path_buf();
+    tokio::spawn(async move {
+        let engine = {
+            let mut guard = state.lock().await;
+            ensure_sync_engine(&mut guard, &cfg_dir)
+        };
+        if let Some(engine) = engine {
+            let mut copy = {
+                let guard = state.lock().await;
+                LocalStore {
+                    data_dir: guard.dt_dir.clone(),
+                    snapshot: guard.store.snapshot.clone(),
+                    queue: guard.store.queue.clone(),
+                }
+            };
+            if engine.flush_queue(&mut copy).await.is_ok() {
+                let mut guard = state.lock().await;
+                guard.store.snapshot.open = copy.snapshot.open;
+                guard.store.snapshot.done_today = copy.snapshot.done_today;
+                guard.store.queue = copy.queue;
+                guard.store.snapshot.pending_count = guard.store.queue.len();
+                let _ = guard.store.save();
+                let _ = tx.send(guard.store.snapshot.clone());
+            }
+        }
+    });
+}
+
+async fn send_msg<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, msg: &RpcMessage) -> Result<()> {
+    let mut json = serde_json::to_string(msg)?;
+    json.push('\n');
+    writer.write_all(json.as_bytes()).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+pub struct DaemonClient {
+    rt_dir: PathBuf,
+}
+
+impl DaemonClient {
+    pub fn default_dir() -> Self {
+        Self {
+            rt_dir: runtime_dir(),
+        }
+    }
+
+    pub async fn request(&self, req: &RpcRequest) -> Result<RpcMessage> {
+        #[cfg(unix)]
+        {
+            use tokio::net::UnixStream;
+            let sock = socket_path(&self.rt_dir);
+            let stream = UnixStream::connect(&sock)
+                .await
+                .with_context(|| format!("Connecting to {}", sock.display()))?;
+            let (r, mut w) = stream.into_split();
+            let mut line = serde_json::to_string(req)?;
+            line.push('\n');
+            w.write_all(line.as_bytes()).await?;
+            w.flush().await?;
+            let mut lines = BufReader::new(r).lines();
+            let resp_line = lines
+                .next_line()
+                .await?
+                .ok_or_else(|| anyhow!("Daemon closed connection"))?;
+            Ok(serde_json::from_str(&resp_line)?)
+        }
+
+        #[cfg(windows)]
+        {
+            use tokio::net::TcpStream;
+            let addr = std::fs::read_to_string(addr_file_path(&self.rt_dir))?;
+            let stream = TcpStream::connect(addr.trim()).await?;
+            let (r, mut w) = stream.into_split();
+            let mut line = serde_json::to_string(req)?;
+            line.push('\n');
+            w.write_all(line.as_bytes()).await?;
+            w.flush().await?;
+            let mut lines = BufReader::new(r).lines();
+            let resp_line = lines
+                .next_line()
+                .await?
+                .ok_or_else(|| anyhow!("Daemon closed connection"))?;
+            Ok(serde_json::from_str(&resp_line)?)
+        }
+    }
+
+    pub async fn subscribe(&self) -> Result<tokio::sync::mpsc::UnboundedReceiver<StoreSnapshot>> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+
+        #[cfg(unix)]
+        {
+            use tokio::net::UnixStream;
+            let sock = socket_path(&self.rt_dir);
+            let stream = UnixStream::connect(&sock)
+                .await
+                .with_context(|| format!("Subscribing to {}", sock.display()))?;
+            let (r, mut w) = stream.into_split();
+            let mut line = serde_json::to_string(&RpcRequest::Subscribe)?;
+            line.push('\n');
+            w.write_all(line.as_bytes()).await?;
+            w.flush().await?;
+
+            tokio::spawn(async move {
+                let _keep_writer = w;
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(l)) = lines.next_line().await {
+                    if let Ok(RpcMessage::Event { snapshot }) = serde_json::from_str(&l) {
+                        if tx.send(snapshot).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
+        #[cfg(windows)]
+        {
+            use tokio::net::TcpStream;
+            let addr = std::fs::read_to_string(addr_file_path(&self.rt_dir))?;
+            let stream = TcpStream::connect(addr.trim()).await?;
+            let (r, mut w) = stream.into_split();
+            let mut line = serde_json::to_string(&RpcRequest::Subscribe)?;
+            line.push('\n');
+            w.write_all(line.as_bytes()).await?;
+            w.flush().await?;
+
+            tokio::spawn(async move {
+                let _keep_writer = w;
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(l)) = lines.next_line().await {
+                    if let Ok(RpcMessage::Event { snapshot }) = serde_json::from_str(&l) {
+                        if tx.send(snapshot).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
+        Ok(rx)
+    }
+
+    /// Ensures the local daemon is running (spawning `yatd daemon` detached if needed).
+    pub async fn ensure_running(&self) -> Result<()> {
+        if self.request(&RpcRequest::Ping).await.is_ok() {
+            return Ok(());
+        }
+        let exe = std::env::current_exe().context("Locating current yatd binary")?;
+        Command::new(exe)
+            .arg("daemon")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("Spawning yatd daemon")?;
+
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if self.request(&RpcRequest::Ping).await.is_ok() {
+                return Ok(());
+            }
+        }
+        Err(anyhow!("Timed out waiting for yatd daemon to start"))
+    }
+}

@@ -1,0 +1,560 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::coding::NotionError;
+use crate::models::{
+    Horizon, Project, ProjectKind, Schema, SharedSettings, TaskChange, TaskDate, TaskStatus,
+    TodoTask,
+};
+use crate::notion::{NotionSettingsDocument, NotionSource, NotionTransport};
+use crate::planner::Planner;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreSnapshot {
+    pub settings: SharedSettings,
+    pub open: Vec<TodoTask>,
+    pub done_today: Vec<TodoTask>,
+    pub last_sync: Option<DateTime<Utc>>,
+    pub last_full_reconcile: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub sync_cursors: HashMap<String, DateTime<Utc>>,
+    #[serde(default)]
+    pub schema_versions: HashMap<String, u32>,
+    #[serde(default)]
+    pub root_page_id: Option<String>,
+    #[serde(default)]
+    pub settings_block_id: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub pending_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum QueuedMutation {
+    Create {
+        op_id: String,
+        local_id: String,
+        project_id: String,
+        task: TodoTask,
+    },
+    Update {
+        op_id: String,
+        task_id: String,
+        project_id: String,
+        changes: Vec<TaskChange>,
+    },
+    Trash {
+        op_id: String,
+        task_id: String,
+        project_id: String,
+    },
+}
+
+pub struct LocalStore {
+    pub data_dir: PathBuf,
+    pub snapshot: StoreSnapshot,
+    pub queue: Vec<QueuedMutation>,
+}
+
+impl LocalStore {
+    pub fn load(data_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(data_dir)?;
+        let cache_path = data_dir.join("cache.json");
+        let queue_path = data_dir.join("queue.json");
+
+        let snapshot: StoreSnapshot = if cache_path.exists() {
+            let raw = fs::read_to_string(&cache_path)?;
+            serde_json::from_str(&raw).unwrap_or_default()
+        } else {
+            StoreSnapshot::default()
+        };
+
+        let mut queue: Vec<QueuedMutation> = if queue_path.exists() {
+            let raw = fs::read_to_string(&queue_path)?;
+            serde_json::from_str(&raw).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let mut store = Self {
+            data_dir: data_dir.to_path_buf(),
+            snapshot,
+            queue: Vec::new(),
+        };
+        store.queue = queue.drain(..).collect();
+        store.snapshot.pending_count = store.queue.len();
+        Ok(store)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        fs::create_dir_all(&self.data_dir)?;
+        let mut snap = self.snapshot.clone();
+        snap.pending_count = self.queue.len();
+        write_atomic(&self.data_dir.join("cache.json"), &serde_json::to_vec_pretty(&snap)?)?;
+        write_atomic(&self.data_dir.join("queue.json"), &serde_json::to_vec_pretty(&self.queue)?)?;
+        Ok(())
+    }
+
+    /// Returns snapshot tasks with any still-queued local updates overlaid so the UI never flickers.
+    pub fn effective_tasks(&self) -> (Vec<TodoTask>, Vec<TodoTask>) {
+        let mut open = self.snapshot.open.clone();
+        let mut done = self.snapshot.done_today.clone();
+        for item in &self.queue {
+            if let QueuedMutation::Update {
+                task_id, changes, ..
+            } = item
+            {
+                let mut combined: Vec<TodoTask> = open.drain(..).chain(done.drain(..)).collect();
+                for t in &mut combined {
+                    if t.id == *task_id {
+                        *t = t.applying(changes);
+                    }
+                }
+                for t in combined {
+                    if t.done {
+                        done.push(t);
+                    } else {
+                        open.push(t);
+                    }
+                }
+            }
+        }
+        (open, done)
+    }
+
+    pub fn enqueue_create(&mut self, mut task: TodoTask) -> TodoTask {
+        let local_id = format!("local-{}", Uuid::new_v4());
+        let project_id = task
+            .project_id
+            .clone()
+            .or_else(|| self.snapshot.settings.projects.first().map(|p| p.data_source_id.clone()))
+            .unwrap_or_default();
+        task.id = local_id.clone();
+        task.project_id = Some(project_id.clone());
+        task.created_time = Utc::now();
+
+        self.snapshot.open.push(task.clone());
+        self.queue.push(QueuedMutation::Create {
+            op_id: Uuid::new_v4().to_string(),
+            local_id,
+            project_id,
+            task: task.clone(),
+        });
+        self.snapshot.pending_count = self.queue.len();
+        let _ = self.save();
+        task
+    }
+
+    pub fn enqueue_update(&mut self, task_id: &str, changes: Vec<TaskChange>) -> Option<TodoTask> {
+        if changes.is_empty() {
+            return None;
+        }
+        let current = self
+            .snapshot
+            .open
+            .iter()
+            .chain(self.snapshot.done_today.iter())
+            .find(|t| t.id == task_id)?
+            .clone();
+
+        let updated = current.applying(&changes);
+        let project_id = updated.project_id.clone().unwrap_or_default();
+
+        self.snapshot.open.retain(|t| t.id != task_id);
+        self.snapshot.done_today.retain(|t| t.id != task_id);
+        if updated.done {
+            self.snapshot.done_today.push(updated.clone());
+        } else {
+            self.snapshot.open.push(updated.clone());
+        }
+
+        if task_id.starts_with("local-") {
+            // Update draft in place inside queued Create mutation.
+            for q in &mut self.queue {
+                if let QueuedMutation::Create { local_id, task, .. } = q {
+                    if local_id == task_id {
+                        *task = updated.clone();
+                    }
+                }
+            }
+        } else {
+            self.queue.push(QueuedMutation::Update {
+                op_id: Uuid::new_v4().to_string(),
+                task_id: task_id.to_string(),
+                project_id,
+                changes,
+            });
+        }
+        self.snapshot.pending_count = self.queue.len();
+        let _ = self.save();
+        Some(updated)
+    }
+
+    pub fn find_task_by_ref(&self, reference: &str) -> Option<TodoTask> {
+        let needle = reference.trim();
+        let lower = needle.to_ascii_lowercase();
+        let all: Vec<&TodoTask> = self
+            .snapshot
+            .open
+            .iter()
+            .chain(self.snapshot.done_today.iter())
+            .collect();
+
+        // 1. Exact ID or short_id
+        if let Some(t) = all.iter().find(|t| {
+            t.id.eq_ignore_ascii_case(needle)
+                || t.short_id
+                    .as_deref()
+                    .map(|s| s.eq_ignore_ascii_case(needle))
+                    .unwrap_or(false)
+        }) {
+            return Some((*t).clone());
+        }
+
+        // 2. Display ID or unique UUID hex prefix
+        let clean_needle: String = lower.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+        if clean_needle.len() >= 3 {
+            let matches: Vec<&&TodoTask> = all
+                .iter()
+                .filter(|t| {
+                    let clean_id: String = t.id.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+                    clean_id.starts_with(&clean_needle) || t.display_id().eq_ignore_ascii_case(needle)
+                })
+                .collect();
+            if matches.len() == 1 {
+                return Some((*matches[0]).clone());
+            }
+        }
+
+        None
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes)?;
+    fs::rename(tmp, path)?;
+    Ok(())
+}
+
+pub struct SyncEngine {
+    pub transport: Arc<dyn NotionTransport>,
+}
+
+impl SyncEngine {
+    pub fn new(transport: Arc<dyn NotionTransport>) -> Self {
+        Self { transport }
+    }
+
+    /// Discovers or bootstraps Notion projects if local settings have none yet.
+    pub async fn ensure_initialized(&self, store: &mut LocalStore) -> Result<(), NotionError> {
+        if !store.snapshot.settings.projects.is_empty() {
+            return Ok(());
+        }
+        let discovered = NotionSource::discover(self.transport.as_ref()).await?;
+        if discovered.is_empty() {
+            let cfg = NotionSource::bootstrap(self.transport.as_ref(), None).await?;
+            if let Some(ref url) = cfg.page_url {
+                if let Some(root) = crate::coding::extract_id(url) {
+                    store.snapshot.root_page_id = Some(root);
+                }
+            }
+            let mut p = Project::new(cfg.data_source_id, "Tasks");
+            p.page_url = cfg.page_url;
+            store.snapshot.settings.projects.push(p);
+        } else {
+            for db in discovered {
+                let mut p = Project::new(db.config.data_source_id, &db.title);
+                p.page_url = db.config.page_url;
+                let lower = db.title.trim().to_ascii_lowercase();
+                if lower == "global" {
+                    p.kind = ProjectKind::Global;
+                    p.short_key = Some("g".into());
+                    p.always_surface_reminders = true;
+                } else if lower == "personal" {
+                    p.kind = ProjectKind::Personal;
+                    p.short_key = Some("p".into());
+                    p.always_surface_reminders = true;
+                }
+                store.snapshot.settings.projects.push(p);
+            }
+        }
+        let _ = store.save();
+        Ok(())
+    }
+
+    /// Ensures `Global` and `Personal` databases exist inside the root YATD page.
+    pub async fn ensure_default_lists(&self, store: &mut LocalStore) -> Result<(), NotionError> {
+        let root_id = match self.resolve_root_page_id(store).await {
+            Ok(id) => id,
+            Err(_) => return Ok(()),
+        };
+
+        for (kind, name) in [
+            (ProjectKind::Global, "Global"),
+            (ProjectKind::Personal, "Personal"),
+        ] {
+            let exists = store.snapshot.settings.projects.iter().any(|p| p.kind == kind);
+            if !exists {
+                let project =
+                    NotionSource::create_project(name, kind, &root_id, self.transport.as_ref()).await?;
+                store.snapshot.settings.projects.push(project);
+                store.snapshot.settings.updated_at = Some(Utc::now());
+            }
+        }
+        let _ = store.save();
+        Ok(())
+    }
+
+    pub async fn resolve_root_page_id(&self, store: &mut LocalStore) -> Result<String, NotionError> {
+        if let Some(ref id) = store.snapshot.root_page_id {
+            return Ok(id.clone());
+        }
+        let first = store
+            .snapshot
+            .settings
+            .projects
+            .first()
+            .ok_or(NotionError::NotConfigured)?;
+        let src = NotionSource::new(&first.data_source_id, Arc::clone(&self.transport));
+        let meta = src.metadata().await?;
+        let mut root = meta.parent_page_id.ok_or_else(|| {
+            NotionError::UnexpectedResponse("First project's database isn't inside a page.".into())
+        })?;
+        let page = NotionSource::page_info(&root, self.transport.as_ref()).await?;
+        if page.title == meta.title {
+            if let Some(gp) = page.parent_page_id {
+                root = gp;
+            }
+        }
+        store.snapshot.root_page_id = Some(root.clone());
+        let _ = store.save();
+        Ok(root)
+    }
+
+    /// Flushes persistent offline mutations to Notion in FIFO order.
+    pub async fn flush_queue(&self, store: &mut LocalStore) -> Result<(), NotionError> {
+        let mut id_remap: HashMap<String, String> = HashMap::new();
+
+        while !store.queue.is_empty() {
+            let item = store.queue[0].clone();
+            match item {
+                QueuedMutation::Create {
+                    local_id,
+                    project_id,
+                    mut task,
+                    ..
+                } => {
+                    if let Some(ref pid) = task.parent_id {
+                        if let Some(real_pid) = id_remap.get(pid) {
+                            task.parent_id = Some(real_pid.clone());
+                        }
+                    }
+                    let src = NotionSource::new(&project_id, Arc::clone(&self.transport));
+                    let created = src.create(&task).await?;
+                    id_remap.insert(local_id.clone(), created.id.clone());
+                    for t in &mut store.snapshot.open {
+                        if t.id == local_id {
+                            *t = created.clone();
+                        }
+                    }
+                }
+                QueuedMutation::Update {
+                    task_id,
+                    project_id,
+                    changes,
+                    ..
+                } => {
+                    let resolved_id = id_remap.get(&task_id).cloned().unwrap_or(task_id);
+                    let src = NotionSource::new(&project_id, Arc::clone(&self.transport));
+                    src.update(&resolved_id, &changes).await?;
+                }
+                QueuedMutation::Trash {
+                    task_id,
+                    project_id,
+                    ..
+                } => {
+                    let resolved_id = id_remap.get(&task_id).cloned().unwrap_or(task_id);
+                    let src = NotionSource::new(&project_id, Arc::clone(&self.transport));
+                    src.trash(&resolved_id).await?;
+                }
+            }
+            store.queue.remove(0);
+            store.snapshot.pending_count = store.queue.len();
+            let _ = store.save();
+        }
+
+        Ok(())
+    }
+
+    /// Syncs shared settings, schema migrations, and tasks across all projects (delta when recent,
+    /// full reconcile every 10 minutes or on first sync).
+    pub async fn sync(&self, store: &mut LocalStore, force_full: bool) -> Result<(), NotionError> {
+        self.flush_queue(store).await?;
+
+        if store.snapshot.settings.projects.is_empty() {
+            self.ensure_initialized(store).await?;
+        }
+
+        // Sync SharedSettings JSON block on root YATD page if root_page_id is known.
+        if let Ok(root_id) = self.resolve_root_page_id(store).await {
+            let doc = NotionSettingsDocument::new(root_id, Arc::clone(&self.transport));
+            if let Ok(loaded) = doc.load().await {
+                if let Some(cid) = loaded.code_block_id.clone() {
+                    store.snapshot.settings_block_id = Some(cid);
+                }
+                let local = store.snapshot.settings.clone();
+                if let Some(ref remote) = loaded.settings {
+                    let merged = remote.merged_with_local(&local);
+                    store.snapshot.settings = merged.clone();
+                    if &merged != remote {
+                        if let Ok(cid) = doc
+                            .save(&merged, store.snapshot.settings_block_id.as_deref())
+                            .await
+                        {
+                            store.snapshot.settings_block_id = Some(cid);
+                        }
+                    }
+                } else if !local.projects.is_empty() {
+                    if let Ok(cid) = doc
+                        .save(&local, store.snapshot.settings_block_id.as_deref())
+                        .await
+                    {
+                        store.snapshot.settings_block_id = Some(cid);
+                    }
+                }
+            }
+        }
+
+        let day_start_hour = store.snapshot.settings.day_start_hour.unwrap_or(4);
+        let planner = Planner::new(day_start_hour);
+        let now = Utc::now();
+        let today = planner.today_date(now);
+
+        let needs_full = force_full
+            || store
+                .snapshot
+                .last_full_reconcile
+                .map(|t| (now - t).num_seconds() >= 600)
+                .unwrap_or(true);
+
+        let projects = store.snapshot.settings.projects.clone();
+        let mut next_open: Vec<TodoTask> = if needs_full {
+            Vec::new()
+        } else {
+            store.snapshot.open.clone()
+        };
+        let mut next_done: Vec<TodoTask> = if needs_full {
+            Vec::new()
+        } else {
+            store.snapshot.done_today.clone()
+        };
+
+        for project in &projects {
+            let src = NotionSource::new(&project.data_source_id, Arc::clone(&self.transport));
+
+            if store.snapshot.schema_versions.get(&project.data_source_id).copied()
+                != Some(Schema::SCHEMA_VERSION)
+            {
+                src.ensure_schema().await?;
+                if let Ok(meta) = src.metadata().await {
+                    if !meta.title.is_empty() {
+                        if let Some(p) = store
+                            .snapshot
+                            .settings
+                            .projects
+                            .iter_mut()
+                            .find(|p| p.data_source_id == project.data_source_id)
+                        {
+                            p.name = meta.title;
+                        }
+                    }
+                }
+                store
+                    .snapshot
+                    .schema_versions
+                    .insert(project.data_source_id.clone(), Schema::SCHEMA_VERSION);
+            }
+
+            let cursor = store.snapshot.sync_cursors.get(&project.data_source_id).copied();
+            if needs_full || cursor.is_none() {
+                let mut open = src.fetch_open().await?;
+                let done = src.fetch_done_on(today).await?;
+
+                for (task, new_date) in planner.rollovers(&open, now) {
+                    let changes = planner.rollover_changes(&task, new_date);
+                    src.update(&task.id, &changes).await?;
+                    if let Some(item) = open.iter_mut().find(|t| t.id == task.id) {
+                        *item = item.applying(&changes);
+                    }
+                }
+                let dup_ids: Vec<String> = planner.duplicates(&open).into_iter().map(|d| d.id.clone()).collect();
+                for dup_id in dup_ids {
+                    src.trash(&dup_id).await?;
+                    open.retain(|t| t.id != dup_id);
+                }
+
+                next_open.extend(open);
+                next_done.extend(done);
+            } else if let Some(since) = cursor {
+                // Delta sync: fetch pages edited since cursor minus 5s clock skew buffer.
+                let safe_since = since - chrono::Duration::seconds(5);
+                let delta = src.fetch_since(safe_since).await?;
+                let changed_ids: HashSet<String> = delta.iter().map(|t| t.id.clone()).collect();
+                next_open.retain(|t| !changed_ids.contains(&t.id));
+                next_done.retain(|t| !changed_ids.contains(&t.id));
+                for task in delta {
+                    if task.done {
+                        let is_today = task
+                            .date
+                            .as_ref()
+                            .map(|d| d.start.with_timezone(&chrono::Local).date_naive() == today)
+                            .unwrap_or(false);
+                        if is_today {
+                            next_done.push(task);
+                        }
+                    } else {
+                        next_open.push(task);
+                    }
+                }
+            }
+
+            store
+                .snapshot
+                .sync_cursors
+                .insert(project.data_source_id.clone(), now);
+        }
+
+        store.snapshot.open = next_open;
+        store.snapshot.done_today = next_done;
+        store.snapshot.last_sync = Some(now);
+        if needs_full {
+            store.snapshot.last_full_reconcile = Some(now);
+        }
+        store.snapshot.last_error = None;
+        store.save().ok();
+        Ok(())
+    }
+
+    /// Creates a 1-day `Daily` child task linked to a `Long-term` parent task.
+    pub fn build_slice_draft(parent: &TodoTask, title: &str, today: chrono::NaiveDate) -> TodoTask {
+        let mut draft = TodoTask::new_draft(title);
+        draft.horizon = Horizon::Daily;
+        draft.status = TaskStatus::Open;
+        draft.date = Some(TaskDate::all_day_local(today));
+        draft.project_id = parent.project_id.clone();
+        draft.priority = parent.priority;
+        draft.parent_id = Some(parent.id.clone());
+        draft
+    }
+}

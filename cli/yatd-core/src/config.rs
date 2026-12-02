@@ -1,0 +1,212 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectionMode {
+    #[default]
+    Auto,
+    Token,
+    Ntn,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalConfig {
+    pub connection: ConnectionMode,
+    pub token: Option<String>,
+    pub ntn_path: Option<String>,
+    pub root_page_id: Option<String>,
+    pub poll_seconds: u64,
+    pub day_start_hour: i32,
+}
+
+impl Default for LocalConfig {
+    fn default() -> Self {
+        Self {
+            connection: ConnectionMode::Auto,
+            token: None,
+            ntn_path: None,
+            root_page_id: None,
+            poll_seconds: 60,
+            day_start_hour: 4,
+        }
+    }
+}
+
+impl LocalConfig {
+    pub fn load(dir: &Path) -> Result<Self> {
+        let path = dir.join("config.toml");
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(&path).with_context(|| format!("Reading {}", path.display()))?;
+        let cfg: Self = toml::from_str(&raw).with_context(|| format!("Parsing {}", path.display()))?;
+        Ok(cfg)
+    }
+
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        fs::create_dir_all(dir)?;
+        let path = dir.join("config.toml");
+        let raw = toml::to_string_pretty(self)?;
+        let tmp = dir.join("config.toml.tmp");
+        fs::write(&tmp, raw)?;
+        fs::rename(tmp, path)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedAuth {
+    Token(String),
+    NtnCli(PathBuf),
+}
+
+pub fn config_dir() -> PathBuf {
+    if let Ok(over) = std::env::var("YATD_CONFIG_DIR") {
+        if !over.trim().is_empty() {
+            return PathBuf::from(over);
+        }
+    }
+    dirs::config_dir()
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".config"))
+        .join("yatd")
+}
+
+pub fn data_dir() -> PathBuf {
+    if let Ok(over) = std::env::var("YATD_DATA_DIR") {
+        if !over.trim().is_empty() {
+            return PathBuf::from(over);
+        }
+    }
+    dirs::data_local_dir()
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".local/share"))
+        .join("yatd")
+}
+
+pub fn runtime_dir() -> PathBuf {
+    if let Ok(over) = std::env::var("YATD_RUNTIME_DIR") {
+        if !over.trim().is_empty() {
+            return PathBuf::from(over);
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".yatd")
+}
+
+/// Resolves Notion credentials:
+/// 1. `YATD_NOTION_TOKEN` env var
+/// 2. `config.toml` `token`
+/// 3. macOS Keychain (`com.shonenada.yatd` / `notion-token`, shared with YATD.app)
+/// 4. `ntn` CLI binary (unless `connection == Token`)
+pub fn resolve_auth(cfg: &LocalConfig) -> Option<ResolvedAuth> {
+    if cfg.connection != ConnectionMode::Ntn {
+        if let Ok(env_tok) = std::env::var("YATD_NOTION_TOKEN") {
+            let trimmed = env_tok.trim();
+            if !trimmed.is_empty() {
+                return Some(ResolvedAuth::Token(trimmed.to_string()));
+            }
+        }
+        if let Some(ref tok) = cfg.token {
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() {
+                return Some(ResolvedAuth::Token(trimmed.to_string()));
+            }
+        }
+        if let Some(kc_tok) = read_macos_keychain() {
+            return Some(ResolvedAuth::Token(kc_tok));
+        }
+    }
+
+    if cfg.connection != ConnectionMode::Token {
+        if let Some(ntn) = locate_ntn(cfg.ntn_path.as_deref()) {
+            return Some(ResolvedAuth::NtnCli(ntn));
+        }
+    }
+
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub fn read_macos_keychain() -> Option<String> {
+    let out = Command::new("/usr/bin/security")
+        .args([
+            "find-generic-password",
+            "-s",
+            "com.shonenada.yatd",
+            "-a",
+            "notion-token",
+            "-w",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn read_macos_keychain() -> Option<String> {
+    None
+}
+
+pub fn locate_ntn(preferred: Option<&str>) -> Option<PathBuf> {
+    if let Some(pref) = preferred {
+        let p = PathBuf::from(pref);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let home = dirs::home_dir();
+    let mut candidates = Vec::new();
+    if let Some(ref h) = home {
+        candidates.push(h.join(".local/bin/ntn"));
+    }
+    candidates.push(PathBuf::from("/opt/homebrew/bin/ntn"));
+    candidates.push(PathBuf::from("/usr/local/bin/ntn"));
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(out) = Command::new("which").arg("ntn").output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    let p = PathBuf::from(s);
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = Command::new("where").arg("ntn").output() {
+            if out.status.success() {
+                if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
+                    let p = PathBuf::from(first.trim());
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}

@@ -1,0 +1,406 @@
+pub mod coding;
+pub mod config;
+pub mod git;
+pub mod models;
+pub mod notion;
+pub mod planner;
+pub mod quick_add;
+pub mod store;
+
+pub use coding::{extract_id, tasks_from_query_response, NotionError};
+pub use config::{config_dir, data_dir, resolve_auth, runtime_dir, ConnectionMode, LocalConfig, ResolvedAuth};
+pub use git::{detect_repo, match_project_for_repo, normalize_remote, RepoContext};
+pub use models::{
+    DiscoveredDatabase, Horizon, Priority, Project, ProjectKind, Repeat, ScheduleRule, Schema,
+    SharedSettings, SourceConfig, SourceMetadata, TaskChange, TaskDate, TaskStatus, TodoTask,
+};
+pub use notion::{NotionHttp, NotionSettingsDocument, NotionSource, NotionTransport, NtnCli};
+pub use planner::{active_project_ids, Bucket, Planner};
+pub use quick_add::QuickAdd;
+pub use store::{LocalStore, QueuedMutation, StoreSnapshot, SyncEngine};
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use chrono::{Local, NaiveDate, NaiveTime, TimeZone, Utc};
+    use serde_json::{json, Value};
+    use uuid::Uuid;
+
+    use super::*;
+
+    #[test]
+    fn parses_existing_swift_query_fixture() {
+        let bytes = include_bytes!("../../../YATDCore/Tests/YATDCoreTests/Fixtures/query.json");
+        let page = tasks_from_query_response(bytes).expect("parse fixture");
+        assert!(page.next_cursor.is_none());
+        assert_eq!(page.tasks.len(), 4);
+
+        assert_eq!(page.tasks[0].title, "Read 20 pages");
+        assert_eq!(page.tasks[0].repeat, Some(Repeat::Daily));
+        assert_eq!(page.tasks[0].horizon, Horizon::Daily);
+        assert!(!page.tasks[0].done);
+
+        assert_eq!(page.tasks[1].title, "Overdue thing");
+        assert!(page.tasks[1].repeat.is_none());
+
+        assert_eq!(page.tasks[2].title, "Standup");
+        assert_eq!(page.tasks[2].repeat, Some(Repeat::Weekdays));
+        assert!(page.tasks[2].date.as_ref().unwrap().has_time);
+
+        assert_eq!(page.tasks[3].title, "Try YATD");
+        assert_eq!(page.tasks[3].priority, Some(Priority::High));
+    }
+
+    #[test]
+    fn shared_settings_v1_backward_compat_and_v2_merge() {
+        let v1_json = r#"{
+            "version": 1,
+            "dayStartHour": 5,
+            "projects": [
+                { "dataSourceID": "ds-1", "name": "Work", "pageURL": "https://notion.so/ds1" }
+            ],
+            "rules": [
+                {
+                    "id": "11111111-1111-1111-1111-111111111111",
+                    "weekdays": [2, 3, 4, 5, 6],
+                    "startMinute": 540,
+                    "endMinute": 1080,
+                    "projectIDs": ["ds-1"]
+                }
+            ]
+        }"#;
+        let remote: SharedSettings = serde_json::from_str(v1_json).expect("decode v1");
+        assert_eq!(remote.version, 1);
+        assert_eq!(remote.projects[0].kind, ProjectKind::Project);
+        assert!(remote.projects[0].git_remotes.is_empty());
+
+        let mut local = SharedSettings::default();
+        let mut work = Project::new("ds-1", "Work");
+        work.git_remotes.push("github.com/shonenada/work".into());
+        let mut global = Project::new("ds-g", "Global");
+        global.kind = ProjectKind::Global;
+        local.projects = vec![work, global];
+
+        let merged = remote.merged_with_local(&local);
+        assert_eq!(merged.version, 2);
+        assert_eq!(merged.projects.len(), 2);
+        assert_eq!(
+            merged.projects[0].git_remotes,
+            vec!["github.com/shonenada/work".to_string()]
+        );
+        assert_eq!(merged.projects[1].kind, ProjectKind::Global);
+
+        // Round-trip serialization preserves fields
+        let encoded = serde_json::to_string(&merged).unwrap();
+        let decoded: SharedSettings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, merged);
+    }
+
+    #[test]
+    fn planner_daily_long_term_and_progress() {
+        let planner = Planner::new(4);
+        let today = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let now = Local
+            .from_local_datetime(&today.and_time(NaiveTime::from_hms_opt(10, 0, 0).unwrap()))
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let mut blocked = TodoTask::new_draft("Blocked task");
+        blocked.id = "t1".into();
+        blocked.status = TaskStatus::Blocked;
+        blocked.date = Some(TaskDate::all_day_local(today));
+
+        let mut today_high = TodoTask::new_draft("High priority today");
+        today_high.id = "t2".into();
+        today_high.priority = Some(Priority::High);
+        today_high.date = Some(TaskDate::all_day_local(today));
+
+        let mut overdue = TodoTask::new_draft("Yesterday task");
+        overdue.id = "t3".into();
+        overdue.date = Some(TaskDate::all_day_local(today - chrono::Duration::days(1)));
+
+        let mut lt = TodoTask::new_draft("Ship v2");
+        lt.id = "lt1".into();
+        lt.horizon = Horizon::LongTerm;
+        lt.status = TaskStatus::Started;
+
+        let mut slice_done = TodoTask::new_draft("Done slice");
+        slice_done.id = "s1".into();
+        slice_done.done = true;
+        slice_done.status = TaskStatus::Done;
+        slice_done.parent_id = Some("lt1".into());
+
+        let mut slice_open = TodoTask::new_draft("Open slice");
+        slice_open.id = "s2".into();
+        slice_open.parent_id = Some("lt1".into());
+        slice_open.date = Some(TaskDate::all_day_local(today));
+
+        let all = vec![today_high, overdue, blocked, lt, slice_done, slice_open];
+        let daily = planner.ranked_daily(&all, now);
+        assert_eq!(daily[0].id, "t1"); // NeedsAttention first
+        assert_eq!(daily[1].id, "t3"); // Overdue before Today
+        assert_eq!(daily[2].id, "t2"); // High priority Today before unprioritized Today
+        assert_eq!(daily[3].id, "s2");
+
+        let long_terms = planner.ranked_long_term(&all);
+        assert_eq!(long_terms.len(), 1);
+        assert_eq!(long_terms[0].id, "lt1");
+
+        let progress = planner.child_progress(&all);
+        assert_eq!(progress.get("lt1"), Some(&(1, 2)));
+    }
+
+    #[test]
+    fn quick_add_parses_legacy_and_v2_tokens() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let mut global = Project::new("ds-g", "Global");
+        global.kind = ProjectKind::Global;
+        let mut personal = Project::new("ds-p", "Personal");
+        personal.kind = ProjectKind::Personal;
+        let mut yatd = Project::new("ds-y", "YATD");
+        yatd.short_key = Some("yatd".into());
+        let projects = vec![global, personal, yatd];
+
+        let t1 = QuickAdd::parse("Standup @10:00-10:15 !h *weekdays #yatd", today, &projects).unwrap();
+        assert_eq!(t1.title, "Standup");
+        assert_eq!(t1.priority, Some(Priority::High));
+        assert_eq!(t1.repeat, Some(Repeat::Weekdays));
+        assert_eq!(t1.project_id.as_deref(), Some("ds-y"));
+        assert!(t1.date.unwrap().has_time);
+
+        let t2 = QuickAdd::parse("Build sync daemon +lt >YATD-12 ?blocked #yatd", today, &projects).unwrap();
+        assert_eq!(t2.title, "Build sync daemon");
+        assert_eq!(t2.horizon, Horizon::LongTerm);
+        assert_eq!(t2.parent_id.as_deref(), Some("YATD-12"));
+        assert_eq!(t2.status, TaskStatus::Blocked);
+        assert!(t2.date.is_none());
+
+        let t3 = QuickAdd::parse("Buy coffee #p !l", today, &projects).unwrap();
+        assert_eq!(t3.project_id.as_deref(), Some("ds-p"));
+        assert_eq!(t3.priority, Some(Priority::Low));
+
+        let t4 = QuickAdd::parse("Renew domain #g", today, &projects).unwrap();
+        assert_eq!(t4.project_id.as_deref(), Some("ds-g"));
+    }
+
+    #[test]
+    fn git_remote_normalization_and_matching() {
+        assert_eq!(
+            normalize_remote("git@github.com:shonenada/yatd.git").as_deref(),
+            Some("github.com/shonenada/yatd")
+        );
+        assert_eq!(
+            normalize_remote("https://github.com/shonenada/yatd.git/").as_deref(),
+            Some("github.com/shonenada/yatd")
+        );
+        assert_eq!(
+            normalize_remote("ssh://git@github.com/shonenada/yatd").as_deref(),
+            Some("github.com/shonenada/yatd")
+        );
+
+        let mut p = Project::new("ds-y", "My Tasks");
+        p.git_remotes.push("github.com/shonenada/yatd".into());
+        let repo = RepoContext {
+            root: "/tmp/yatd".into(),
+            repo_name: "yatd".into(),
+            remote_slug: Some("github.com/shonenada/yatd".into()),
+        };
+        let projects = [p];
+        let matched = match_project_for_repo(&repo, &projects).unwrap();
+        assert_eq!(matched.data_source_id, "ds-y");
+    }
+
+    struct MockTransport {
+        requests: Mutex<Vec<(String, String)>>,
+        pages: Mutex<Vec<Value>>,
+    }
+
+    impl MockTransport {
+        fn new() -> Self {
+            Self {
+                requests: Mutex::new(Vec::new()),
+                pages: Mutex::new(vec![json!({
+                    "object": "page",
+                    "id": "page-1",
+                    "created_time": "2026-12-02T01:00:00.000Z",
+                    "last_edited_time": "2026-12-02T01:00:00.000Z",
+                    "in_trash": false,
+                    "properties": {
+                        "Name": { "title": [{ "plain_text": "Existing task" }] },
+                        "Done": { "checkbox": false },
+                        "Horizon": { "select": { "name": "Daily" } },
+                        "Status": { "select": { "name": "Open" } }
+                    }
+                })]),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl NotionTransport for MockTransport {
+        async fn api(&self, path: &str, method: &str, body: Option<Value>) -> Result<Vec<u8>, NotionError> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push((method.to_string(), path.to_string()));
+
+            if method == "GET" && path.starts_with("/v1/data_sources/") {
+                return Ok(serde_json::to_vec(&json!({
+                    "object": "data_source",
+                    "id": "ds-1",
+                    "title": [{ "plain_text": "YATD" }],
+                    "database_parent": { "page_id": "root-1" },
+                    "properties": {
+                        "Name": { "type": "title" },
+                        "Done": { "type": "checkbox" },
+                        "Date": { "type": "date" },
+                        "Repeat": { "type": "select" },
+                        "Started": { "type": "date" },
+                        "Finished": { "type": "date" },
+                        "Plan Start": { "type": "date" },
+                        "Horizon": { "type": "select" },
+                        "Status": { "type": "select" },
+                        "Parent ID": { "type": "rich_text" },
+                        "Notes": { "type": "rich_text" }
+                    }
+                }))
+                .unwrap());
+            }
+            if method == "GET" && path == "/v1/pages/root-1" {
+                return Ok(serde_json::to_vec(&json!({
+                    "object": "page",
+                    "id": "root-1",
+                    "parent": { "type": "workspace" },
+                    "properties": { "title": { "type": "title", "title": [{ "plain_text": "YATD" }] } }
+                }))
+                .unwrap());
+            }
+            if method == "GET" && path.starts_with("/v1/blocks/") {
+                return Ok(serde_json::to_vec(&json!({
+                    "object": "list",
+                    "results": [],
+                    "has_more": false
+                }))
+                .unwrap());
+            }
+            if method == "PATCH" && path.contains("/children") {
+                return Ok(serde_json::to_vec(&json!({
+                    "results": [{
+                        "id": "toggle-1",
+                        "type": "toggle",
+                        "toggle": { "rich_text": [{ "plain_text": "YATD settings" }] }
+                    }]
+                }))
+                .unwrap());
+            }
+            if method == "POST" && path.ends_with("/query") {
+                let pages = self.pages.lock().unwrap().clone();
+                return Ok(serde_json::to_vec(&json!({
+                    "object": "list",
+                    "results": pages,
+                    "has_more": false
+                }))
+                .unwrap());
+            }
+            if method == "POST" && path == "/v1/pages" {
+                let props = body.unwrap().get("properties").cloned().unwrap();
+                let new_page = json!({
+                    "object": "page",
+                    "id": "page-created",
+                    "created_time": "2026-12-02T02:00:00.000Z",
+                    "last_edited_time": "2026-12-02T02:00:00.000Z",
+                    "in_trash": false,
+                    "properties": {
+                        "Name": { "title": [{ "plain_text": props["Name"]["title"][0]["text"]["content"].as_str().unwrap_or("New") }] },
+                        "Done": { "checkbox": false },
+                        "Horizon": { "select": { "name": "Daily" } },
+                        "Status": { "select": { "name": "Open" } }
+                    }
+                });
+                self.pages.lock().unwrap().push(new_page.clone());
+                return Ok(serde_json::to_vec(&new_page).unwrap());
+            }
+            if method == "PATCH" && path.starts_with("/v1/pages/") {
+                return Ok(b"{}".to_vec());
+            }
+            Ok(b"{}".to_vec())
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_queue_persists_and_flushes_on_sync() {
+        let dir = std::env::temp_dir().join(format!("yatd-test-{}", Uuid::new_v4()));
+        let mut store = LocalStore::load(&dir).unwrap();
+        let mut project = Project::new("ds-1", "YATD");
+        project.short_key = Some("yatd".into());
+        store.snapshot.settings.projects.push(project);
+        store.snapshot.root_page_id = Some("root-1".into());
+
+        // Enqueue offline create + update
+        let mut draft = TodoTask::new_draft("Queued offline task");
+        draft.project_id = Some("ds-1".into());
+        let created_local = store.enqueue_create(draft);
+        assert!(created_local.id.starts_with("local-"));
+        store.enqueue_update(&created_local.id, vec![TaskChange::Status(TaskStatus::Started)]);
+        drop(store);
+
+        // Reload from disk and verify queue survived
+        let mut reloaded = LocalStore::load(&dir).unwrap();
+        assert_eq!(reloaded.queue.len(), 1);
+        assert_eq!(reloaded.snapshot.open.len(), 1);
+
+        let transport = Arc::new(MockTransport::new());
+        let engine = SyncEngine::new(transport.clone());
+        engine.sync(&mut reloaded, false).await.unwrap();
+
+        assert!(reloaded.queue.is_empty());
+        assert_eq!(reloaded.snapshot.open.len(), 2);
+        assert!(reloaded.snapshot.open.iter().any(|t| t.id == "page-created"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ntn_cli_retries_with_notion_keyring_zero_on_keychain_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("yatd-ntn-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-ntn.sh");
+        let body = r#"#!/bin/sh
+if [ "${NOTION_KEYRING:-}" = "0" ]; then
+  printf '{"ok":true}'
+  exit 0
+fi
+echo "error: Failed to fetch token from keychain" >&2
+echo "  hint: Set NOTION_KEYRING=0 to use file-based auth instead of the OS keychain." >&2
+exit 1
+"#;
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let cli = NtnCli::new(script);
+        let res = cli.api("/v1/search", "POST", None).await.expect("should retry with NOTION_KEYRING=0");
+        assert_eq!(String::from_utf8_lossy(&res), r#"{"ok":true}"#);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn derive_id_prefix_enforces_notion_rules() {
+        use crate::notion::derive_id_prefix;
+
+        assert_eq!(derive_id_prefix("Global", ProjectKind::Global), "GLB");
+        assert_eq!(derive_id_prefix("Personal", ProjectKind::Personal), "PER");
+        assert_eq!(derive_id_prefix("yatd", ProjectKind::Project), "YATD");
+        assert_eq!(derive_id_prefix("a", ProjectKind::Project), "AT");
+        assert_eq!(derive_id_prefix("123_foo_bar", ProjectKind::Project), "FOOBAR");
+        assert_eq!(derive_id_prefix("very-long-project-name", ProjectKind::Project), "VERY-LONG-");
+        assert_eq!(derive_id_prefix("12345", ProjectKind::Project), "PRJ");
+    }
+}

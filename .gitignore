@@ -17,3 +17,6 @@ vendor/bundle
 # Secrets
 .env
 *.p8
+
+# Rust CLI / Herdr plugin
+cli/target/

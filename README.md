@@ -148,5 +148,92 @@ Someday idea ~
 
 - `YATDCore/`: Swift package with the models, Notion JSON coding, `Planner` (ranking/recurrence/rollover), `QuickAdd` and `NtnCLISource`. All UI-free and unit-tested.
 - `YATD/`: the SwiftUI/AppKit app (`TaskStore`, floating panel, menu bar, settings).
+- `cli/`: Rust workspace (`yatd-core` + `yatd-cli`) providing the `yatd` CLI, local sync daemon, and multi-pane Herdr TUI.
+- `herdr-plugin.toml`: Herdr plugin manifest.
 
 Data access goes through the `TaskSource` protocol, so a direct REST/OAuth source can replace `ntn` later. The app is unsandboxed because it runs `ntn` as a subprocess.
+
+## Herdr Plugin & CLI (`yatd`)
+
+Run multiple live-synced YATD panels simultaneously across Ghostty + Herdr workspaces, tabs, and split panes (backed by one local `yatd daemon` so opening many panels makes zero extra Notion API calls).
+
+### Install & Link
+
+```sh
+just cli-build        # builds cli/target/release/yatd
+just cli-install      # optional: installs `yatd` into ~/.cargo/bin
+just herdr-link       # runs `herdr plugin link .`
+```
+
+### Auth & Setup
+
+- If you already signed in to the YATD macOS app with an integration token or `ntn login`, `yatd` picks up your macOS Keychain token / `ntn` automatically.
+- Otherwise (e.g. on Windows or headless setups): `yatd auth set-token ntn_...`
+- Sync, initialize `Global` & `Personal` reminder lists, and bind a Git repo to a Notion project:
+
+```sh
+yatd sync
+yatd projects init-lists
+yatd projects bind-repo
+```
+
+### Opening Multiple Herdr Panels
+
+```sh
+yatd herdr panel --placement split --direction right --scope .     # project panel for current repo
+yatd herdr panel-pair --scope .                                     # stacked Daily + Long-term panels
+yatd herdr panel --placement split --scope global,personal --compact
+yatd herdr panel --placement overlay --scope all                    # full board overlay
+```
+
+Or print and append conflict-free keybindings for `~/.config/herdr/config.toml` (use `--windows` on Windows):
+
+```sh
+yatd herdr config-template
+yatd herdr config-template >> ~/.config/herdr/config.toml
+herdr server reload-config
+```
+
+```toml
+[[keys.command]]
+key = "prefix+y"
+type = "plugin_action"
+command = "yatd.panel-project"
+description = "Open YATD Project Panel"
+
+[[keys.command]]
+key = "prefix+shift+y"
+type = "plugin_action"
+command = "yatd.panel-daily-longterm"
+description = "Open YATD Daily + Long-term Panels"
+
+[[keys.command]]
+key = "prefix+m"
+type = "plugin_action"
+command = "yatd.panel-reminders"
+description = "Open YATD Global & Personal Panel"
+
+[[keys.command]]
+key = "prefix+shift+o"
+type = "plugin_action"
+command = "yatd.open-board"
+description = "Open YATD Board Overlay"
+
+[[keys.command]]
+key = "prefix+shift+a"
+type = "plugin_action"
+command = "yatd.quick-capture"
+description = "YATD Quick Capture"
+```
+
+### CLI & Agent Usage
+
+```sh
+yatd ls --json                                  # auto-scoped by git repo (or Global/Personal)
+yatd add "Fix OAuth refresh !h"                 # Daily task today
+yatd add --long-term "Auth v2" --due 2026-12-20 # Long-term milestone
+yatd add -g "Renew domain"                      # Global minor task (#g)
+yatd add -P "Buy coffee beans"                  # Personal minor task (#p)
+yatd slice <ID> "Write token tests"             # 1-day child slice linked to a Long-term task
+yatd status <ID> blocked --note "Waiting on API key"
+```

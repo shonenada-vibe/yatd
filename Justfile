@@ -110,3 +110,21 @@ publish:
 # Open a PR on the Homebrew tap updating Casks/yatd.rb to the published release.
 tap:
     bundle exec fastlane mac tap
+
+# --- Herdr plugin & CLI (Rust) ---
+
+# Build the release `yatd` CLI / TUI / daemon binary.
+cli-build:
+    cargo build --release --manifest-path cli/Cargo.toml
+
+# Run Rust tests for yatd-core and yatd-cli.
+cli-test:
+    cargo test --manifest-path cli/Cargo.toml
+
+# Install `yatd` CLI into ~/.cargo/bin.
+cli-install:
+    cargo install --path cli/yatd-cli --force
+
+# Link this repository as a local Herdr plugin.
+herdr-link: cli-build
+    herdr plugin link .

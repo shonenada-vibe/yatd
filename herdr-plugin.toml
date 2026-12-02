@@ -1,0 +1,173 @@
+id = "yatd"
+name = "YATD"
+version = "0.1.0"
+min_herdr_version = "0.9.0"
+description = "Cross-machine Notion task manager for Herdr: multi-project Daily & Long-term tasks, Global & Personal lists, and live-synced multi-pane TUI."
+platforms = ["macos", "linux", "windows"]
+
+[[build]]
+command = ["cargo", "build", "--release", "--manifest-path", "cli/Cargo.toml"]
+
+[[panes]]
+id = "project"
+title = "YATD Project"
+placement = "split"
+platforms = ["macos", "linux"]
+command = ["cli/target/release/yatd", "tui", "--scope", "."]
+
+[[panes]]
+id = "project-windows"
+title = "YATD Project"
+placement = "split"
+platforms = ["windows"]
+command = ["cli/target/release/yatd.exe", "tui", "--scope", "."]
+
+[[panes]]
+id = "daily"
+title = "YATD Daily"
+placement = "split"
+platforms = ["macos", "linux"]
+command = ["cli/target/release/yatd", "tui", "--scope", ".", "--horizon", "daily", "--compact"]
+
+[[panes]]
+id = "daily-windows"
+title = "YATD Daily"
+placement = "split"
+platforms = ["windows"]
+command = ["cli/target/release/yatd.exe", "tui", "--scope", ".", "--horizon", "daily", "--compact"]
+
+[[panes]]
+id = "long-term"
+title = "YATD Long-term"
+placement = "split"
+platforms = ["macos", "linux"]
+command = ["cli/target/release/yatd", "tui", "--scope", ".", "--horizon", "long-term", "--compact"]
+
+[[panes]]
+id = "long-term-windows"
+title = "YATD Long-term"
+placement = "split"
+platforms = ["windows"]
+command = ["cli/target/release/yatd.exe", "tui", "--scope", ".", "--horizon", "long-term", "--compact"]
+
+[[panes]]
+id = "reminders"
+title = "YATD Global+Personal"
+placement = "split"
+platforms = ["macos", "linux"]
+command = ["cli/target/release/yatd", "tui", "--scope", "global,personal", "--compact"]
+
+[[panes]]
+id = "reminders-windows"
+title = "YATD Global+Personal"
+placement = "split"
+platforms = ["windows"]
+command = ["cli/target/release/yatd.exe", "tui", "--scope", "global,personal", "--compact"]
+
+[[panes]]
+id = "board"
+title = "YATD All Projects"
+placement = "overlay"
+platforms = ["macos", "linux"]
+command = ["cli/target/release/yatd", "tui", "--scope", "all"]
+
+[[panes]]
+id = "board-windows"
+title = "YATD All Projects"
+placement = "overlay"
+platforms = ["windows"]
+command = ["cli/target/release/yatd.exe", "tui", "--scope", "all"]
+
+[[panes]]
+id = "capture"
+title = "YATD Quick Capture"
+placement = "overlay"
+platforms = ["macos", "linux"]
+command = ["cli/target/release/yatd", "herdr", "quick-capture"]
+
+[[panes]]
+id = "capture-windows"
+title = "YATD Quick Capture"
+placement = "overlay"
+platforms = ["windows"]
+command = ["cli/target/release/yatd.exe", "herdr", "quick-capture"]
+
+[[actions]]
+id = "panel-project"
+title = "Open YATD Project Panel"
+description = "Split a live YATD panel scoped to the current git repository"
+contexts = ["workspace", "pane"]
+platforms = ["macos", "linux"]
+command = ["cli/target/release/yatd", "herdr", "panel", "--entrypoint", "project", "--placement", "split", "--direction", "right"]
+
+[[actions]]
+id = "panel-project-windows"
+title = "Open YATD Project Panel"
+description = "Split a live YATD panel scoped to the current git repository"
+contexts = ["workspace", "pane"]
+platforms = ["windows"]
+command = ["cli/target/release/yatd.exe", "herdr", "panel", "--entrypoint", "project-windows", "--placement", "split", "--direction", "right"]
+
+[[actions]]
+id = "open-board"
+title = "Open YATD Board Overlay"
+description = "Open full YATD multi-project board as an overlay pane"
+contexts = ["workspace", "pane"]
+platforms = ["macos", "linux"]
+command = ["cli/target/release/yatd", "herdr", "panel", "--entrypoint", "board", "--placement", "overlay"]
+
+[[actions]]
+id = "open-board-windows"
+title = "Open YATD Board Overlay"
+description = "Open full YATD multi-project board as an overlay pane"
+contexts = ["workspace", "pane"]
+platforms = ["windows"]
+command = ["cli/target/release/yatd.exe", "herdr", "panel", "--entrypoint", "board-windows", "--placement", "overlay"]
+
+[[actions]]
+id = "panel-daily-longterm"
+title = "Open Daily + Long-term Panels"
+description = "Open stacked Daily and Long-term YATD panels for this workspace"
+contexts = ["workspace", "pane"]
+platforms = ["macos", "linux"]
+command = ["cli/target/release/yatd", "herdr", "panel-pair", "--scope", "."]
+
+[[actions]]
+id = "panel-daily-longterm-windows"
+title = "Open Daily + Long-term Panels"
+description = "Open stacked Daily and Long-term YATD panels for this workspace"
+contexts = ["workspace", "pane"]
+platforms = ["windows"]
+command = ["cli/target/release/yatd.exe", "herdr", "panel-pair", "--scope", "."]
+
+[[actions]]
+id = "panel-reminders"
+title = "Open Global & Personal Panel"
+description = "Split a compact YATD panel for Global and Personal minor reminders"
+contexts = ["workspace", "pane"]
+platforms = ["macos", "linux"]
+command = ["cli/target/release/yatd", "herdr", "panel", "--entrypoint", "reminders", "--placement", "split", "--direction", "right"]
+
+[[actions]]
+id = "panel-reminders-windows"
+title = "Open Global & Personal Panel"
+description = "Split a compact YATD panel for Global and Personal minor reminders"
+contexts = ["workspace", "pane"]
+platforms = ["windows"]
+command = ["cli/target/release/yatd.exe", "herdr", "panel", "--entrypoint", "reminders-windows", "--placement", "split", "--direction", "right"]
+
+[[actions]]
+id = "quick-capture"
+title = "Quick Capture Task"
+description = "Open YATD Quick Capture overlay"
+contexts = ["workspace", "pane"]
+platforms = ["macos", "linux"]
+command = ["cli/target/release/yatd", "herdr", "panel", "--entrypoint", "capture", "--placement", "overlay"]
+
+[[actions]]
+id = "quick-capture-windows"
+title = "Quick Capture Task"
+description = "Open YATD Quick Capture overlay"
+contexts = ["workspace", "pane"]
+platforms = ["windows"]
+command = ["cli/target/release/yatd.exe", "herdr", "panel", "--entrypoint", "capture-windows", "--placement", "overlay"]

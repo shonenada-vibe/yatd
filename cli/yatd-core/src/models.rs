@@ -30,6 +30,16 @@ impl Priority {
         }
     }
 
+    /// Parses priority loosely from CLI/quick-add inputs (`h`/`high`/`1`, etc.).
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "h" | "high" | "1" => Some(Priority::High),
+            "m" | "med" | "medium" | "2" => Some(Priority::Medium),
+            "l" | "low" | "3" => Some(Priority::Low),
+            _ => None,
+        }
+    }
+
     /// Lower sorts first. Tasks without priority sit between Medium (1) and Low (3).
     pub fn rank(&self) -> u8 {
         match self {
@@ -256,7 +266,8 @@ impl TodoTask {
                 return sid.clone();
             }
         }
-        let hex: String = self.id.chars().filter(|c| c.is_ascii_hexdigit()).take(6).collect();
+        let raw_id = self.id.strip_prefix("local-").unwrap_or(&self.id);
+        let hex: String = raw_id.chars().filter(|c| c.is_ascii_hexdigit()).take(6).collect();
         if hex.is_empty() {
             "draft".to_string()
         } else {

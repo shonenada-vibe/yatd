@@ -57,6 +57,10 @@ pub struct LsArgs {
     #[arg(long)]
     pub done: bool,
 
+    /// Sync with Notion before listing
+    #[arg(long)]
+    pub sync: bool,
+
     /// Machine-readable JSON output for agents
     #[arg(long)]
     pub json: bool,
@@ -99,6 +103,10 @@ pub struct AddArgs {
     #[arg(short, long)]
     pub notes: Option<String>,
 
+    /// Flush change to Notion before exiting (also enabled by YATD_WAIT=1)
+    #[arg(short, long)]
+    pub wait: bool,
+
     /// Emit JSON
     #[arg(long)]
     pub json: bool,
@@ -110,6 +118,9 @@ pub struct SliceArgs {
     pub parent_id: String,
     /// Title of today's 1-day task
     pub title: Vec<String>,
+    /// Flush change to Notion before exiting (also enabled by YATD_WAIT=1)
+    #[arg(short, long)]
+    pub wait: bool,
     #[arg(long)]
     pub json: bool,
 }
@@ -123,6 +134,9 @@ pub struct StatusArgs {
     /// Optional note / block reason
     #[arg(short, long)]
     pub note: Option<String>,
+    /// Flush change to Notion before exiting (also enabled by YATD_WAIT=1)
+    #[arg(short, long)]
+    pub wait: bool,
     #[arg(long)]
     pub json: bool,
 }
@@ -130,6 +144,9 @@ pub struct StatusArgs {
 #[derive(Args, Debug)]
 pub struct TaskIdArgs {
     pub id: String,
+    /// Flush change to Notion before exiting (also enabled by YATD_WAIT=1)
+    #[arg(short, long)]
+    pub wait: bool,
     #[arg(long)]
     pub json: bool,
 }
@@ -138,8 +155,80 @@ pub struct TaskIdArgs {
 pub struct NoteArgs {
     pub id: String,
     pub note: Vec<String>,
+    /// Flush change to Notion before exiting (also enabled by YATD_WAIT=1)
+    #[arg(short, long)]
+    pub wait: bool,
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ShowArgs {
+    /// Task ID (short ID, hex prefix, or full UUID)
+    pub id: String,
+    /// Sync with Notion before reading
+    #[arg(long)]
+    pub sync: bool,
+    /// Machine-readable JSON output
+    #[arg(long)]
+    pub json: bool,
+    /// Bypass daemon and read local cache directly
+    #[arg(long)]
+    pub no_daemon: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct EditArgs {
+    /// Task ID (short ID, hex prefix, or full UUID)
+    pub id: String,
+    /// New task title
+    #[arg(long)]
+    pub title: Option<String>,
+    /// New status: open, ready, started, blocked, review, done
+    #[arg(long)]
+    pub status: Option<String>,
+    /// New priority: high, medium, low, or none
+    #[arg(long)]
+    pub priority: Option<String>,
+    /// Horizon: daily or long-term
+    #[arg(long)]
+    pub horizon: Option<String>,
+    /// Due date (YYYY-MM-DD) or "none" to clear
+    #[arg(long)]
+    pub due: Option<String>,
+    /// Set notes text
+    #[arg(long)]
+    pub note: Option<String>,
+    /// Clear notes text
+    #[arg(long)]
+    pub clear_note: bool,
+    /// Parent Long-term task ID or "none" to clear
+    #[arg(long)]
+    pub parent: Option<String>,
+    /// Flush change to Notion before exiting (also enabled by YATD_WAIT=1)
+    #[arg(short, long)]
+    pub wait: bool,
+    /// Emit JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ConfigCommand {
+    /// Show current local configuration (tokens are masked)
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update local daemon/planner configuration
+    Set {
+        /// Background sync poll interval in seconds (minimum 5)
+        #[arg(long)]
+        poll_seconds: Option<u64>,
+        /// Logical day start hour (0-23)
+        #[arg(long)]
+        day_start_hour: Option<i32>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -203,9 +292,22 @@ struct LsJsonRow<'a> {
 }
 
 pub async fn get_snapshot(no_daemon: bool) -> Result<StoreSnapshot> {
+    get_snapshot_with_sync(no_daemon, false).await
+}
+
+pub async fn get_snapshot_with_sync(no_daemon: bool, sync_first: bool) -> Result<StoreSnapshot> {
     if !no_daemon {
         let client = DaemonClient::default_dir();
         if client.ensure_running().await.is_ok() {
+            if sync_first {
+                match client.request(&RpcRequest::Sync { force_full: false }).await? {
+                    RpcMessage::Ok {
+                        snapshot: Some(s), ..
+                    } => return Ok(s),
+                    RpcMessage::Err { error } => return Err(anyhow!(error)),
+                    _ => {}
+                }
+            }
             if let Ok(RpcMessage::Ok {
                 snapshot: Some(s), ..
             }) = client.request(&RpcRequest::Snapshot).await
@@ -217,8 +319,20 @@ pub async fn get_snapshot(no_daemon: bool) -> Result<StoreSnapshot> {
     Ok(LocalStore::load(&data_dir())?.snapshot)
 }
 
+async fn maybe_flush_after_write(client: &DaemonClient, wait: bool) -> Result<()> {
+    let env_wait = std::env::var("YATD_WAIT").ok().as_deref() == Some("1");
+    if !(wait || env_wait) {
+        return Ok(());
+    }
+    match client.request(&RpcRequest::Flush).await? {
+        RpcMessage::Ok { .. } => Ok(()),
+        RpcMessage::Err { error } => Err(anyhow!(error)),
+        _ => Ok(()),
+    }
+}
+
 pub async fn cmd_ls(args: LsArgs) -> Result<()> {
-    let snapshot = get_snapshot(args.no_daemon).await?;
+    let snapshot = get_snapshot_with_sync(args.no_daemon, args.sync).await?;
     let day_start = snapshot.settings.day_start_hour.unwrap_or(4);
     let planner = Planner::new(day_start);
     let now = Utc::now();
@@ -245,9 +359,14 @@ pub async fn cmd_ls(args: LsArgs) -> Result<()> {
     let progress = planner.child_progress(&all_tasks);
     let scoped: Vec<TodoTask> = all_tasks
         .into_iter()
-        .filter(|t| match &t.project_id {
-            Some(pid) => scope_ids.contains(pid),
-            None => true,
+        .filter(|t| {
+            if args.all || scope_ids.is_empty() {
+                return true;
+            }
+            match t.project_id.as_deref() {
+                Some(pid) if !pid.is_empty() => scope_ids.contains(pid),
+                _ => true,
+            }
         })
         .filter(|t| {
             if args.daily && t.horizon != Horizon::Daily {
@@ -458,7 +577,16 @@ pub async fn cmd_add(args: AddArgs) -> Result<()> {
         draft.date = Some(TaskDate::all_day_local(day));
     }
     if let Some(ref pid) = args.parent {
-        draft.parent_id = Some(pid.clone());
+        let store = LocalStore {
+            data_dir: data_dir(),
+            snapshot: snapshot.clone(),
+            queue: Vec::new(),
+        };
+        let resolved_pid = store
+            .find_task_by_ref(pid)
+            .map(|t| t.id)
+            .unwrap_or_else(|| pid.clone());
+        draft.parent_id = Some(resolved_pid);
     }
     if let Some(ref notes) = args.notes {
         draft.notes = Some(notes.clone());
@@ -509,6 +637,7 @@ pub async fn cmd_add(args: AddArgs) -> Result<()> {
 
     match client.request(&RpcRequest::CreateTask { task: draft }).await? {
         RpcMessage::Ok { task: Some(t), .. } => {
+            maybe_flush_after_write(&client, args.wait).await?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&t)?);
             } else {
@@ -536,6 +665,7 @@ pub async fn cmd_slice(args: SliceArgs) -> Result<()> {
         .await?
     {
         RpcMessage::Ok { task: Some(t), .. } => {
+            maybe_flush_after_write(&client, args.wait).await?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&t)?);
             } else {
@@ -582,6 +712,7 @@ pub async fn cmd_status(args: StatusArgs) -> Result<()> {
         .await?
     {
         RpcMessage::Ok { task: Some(t), .. } => {
+            maybe_flush_after_write(&client, args.wait).await?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&t)?);
             } else {
@@ -625,6 +756,7 @@ pub async fn cmd_note(args: NoteArgs) -> Result<()> {
         .await?
     {
         RpcMessage::Ok { task: Some(t), .. } => {
+            maybe_flush_after_write(&client, args.wait).await?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&t)?);
             } else {
@@ -645,6 +777,7 @@ pub async fn cmd_complete(args: TaskIdArgs) -> Result<()> {
         .await?
     {
         RpcMessage::Ok { task: Some(t), .. } => {
+            maybe_flush_after_write(&client, args.wait).await?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&t)?);
             } else {
@@ -665,6 +798,7 @@ pub async fn cmd_reopen(args: TaskIdArgs) -> Result<()> {
         .await?
     {
         RpcMessage::Ok { task: Some(t), .. } => {
+            maybe_flush_after_write(&client, args.wait).await?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&t)?);
             } else {
@@ -685,10 +819,254 @@ pub async fn cmd_start(args: TaskIdArgs) -> Result<()> {
         .await?
     {
         RpcMessage::Ok { task: Some(t), .. } => {
+            maybe_flush_after_write(&client, args.wait).await?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&t)?);
             } else {
                 println!("Started [{}] {}", t.display_id(), t.title);
+            }
+        }
+        RpcMessage::Err { error } => return Err(anyhow!(error)),
+        _ => {}
+    }
+    Ok(())
+}
+
+pub async fn cmd_rm(args: TaskIdArgs) -> Result<()> {
+    let client = DaemonClient::default_dir();
+    client.ensure_running().await?;
+    match client
+        .request(&RpcRequest::TrashTask { task_id: args.id })
+        .await?
+    {
+        RpcMessage::Ok { task: Some(t), .. } => {
+            maybe_flush_after_write(&client, args.wait).await?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&t)?);
+            } else {
+                println!("Trashed [{}] {}", t.display_id(), t.title);
+            }
+        }
+        RpcMessage::Err { error } => return Err(anyhow!(error)),
+        _ => {}
+    }
+    Ok(())
+}
+
+pub async fn cmd_carry_over(args: TaskIdArgs) -> Result<()> {
+    let client = DaemonClient::default_dir();
+    client.ensure_running().await?;
+    match client
+        .request(&RpcRequest::CarryOver { task_id: args.id })
+        .await?
+    {
+        RpcMessage::Ok { task: Some(t), .. } => {
+            maybe_flush_after_write(&client, args.wait).await?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&t)?);
+            } else {
+                println!("Carried over [{}] {}", t.display_id(), t.title);
+            }
+        }
+        RpcMessage::Err { error } => return Err(anyhow!(error)),
+        _ => {}
+    }
+    Ok(())
+}
+
+pub async fn cmd_show(args: ShowArgs) -> Result<()> {
+    let snapshot = get_snapshot_with_sync(args.no_daemon, args.sync).await?;
+    let store = LocalStore {
+        data_dir: data_dir(),
+        snapshot: snapshot.clone(),
+        queue: Vec::new(),
+    };
+    let task = store
+        .find_task_by_ref(&args.id)
+        .ok_or_else(|| anyhow!("Task not found: {}", args.id))?;
+
+    let project = task
+        .project_id
+        .as_deref()
+        .and_then(|pid| snapshot.settings.projects.iter().find(|p| p.data_source_id == pid))
+        .cloned();
+    let parent = task
+        .parent_id
+        .as_deref()
+        .and_then(|pid| store.find_task_by_ref(pid));
+    let children: Vec<TodoTask> = snapshot
+        .open
+        .iter()
+        .chain(snapshot.done_today.iter())
+        .filter(|t| t.parent_id.as_deref() == Some(task.id.as_str()))
+        .cloned()
+        .collect();
+
+    if args.json {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ShowJson {
+            task: TodoTask,
+            project: Option<Project>,
+            parent: Option<TodoTask>,
+            children: Vec<TodoTask>,
+        }
+        let out = ShowJson {
+            task,
+            project,
+            parent,
+            children,
+        };
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
+    println!("[{}] {}", task.display_id(), task.title);
+    println!("ID:       {}", task.id);
+    println!(
+        "Project:  {}",
+        project.as_ref().map(|p| p.name.as_str()).unwrap_or("Tasks")
+    );
+    println!("Horizon:  {}", task.horizon.as_str());
+    println!("Status:   {}", task.status.as_str());
+    println!("Done:     {}", task.done);
+    if let Some(pri) = task.priority {
+        println!("Priority: {}", pri.as_str());
+    }
+    if let Some(ref d) = task.date {
+        println!(
+            "Date:     {}",
+            yatd_core::coding::format_date_string(d.start, d.has_time)
+        );
+    }
+    if let Some(ps) = task.planned_start {
+        println!("Planned:  {}", format_time_short(ps));
+    }
+    if let Some(sa) = task.started_at {
+        println!("Started:  {}", sa.with_timezone(&Local).format("%Y-%m-%d %H:%M"));
+    }
+    if let Some(fa) = task.finished_at {
+        println!("Finished: {}", fa.with_timezone(&Local).format("%Y-%m-%d %H:%M"));
+    }
+    if let Some(ref p) = parent {
+        println!("Parent:   [{}] {}", p.display_id(), p.title);
+    }
+    if !children.is_empty() {
+        let done_c = children.iter().filter(|c| c.done).count();
+        println!("Slices:   {done_c}/{}", children.len());
+        for c in &children {
+            let mark = if c.done { "✓" } else { "○" };
+            println!("  {mark} [{}] {} ({})", c.display_id(), c.title, c.status.as_str());
+        }
+    }
+    if let Some(ref notes) = task.notes {
+        println!("Notes:    {notes}");
+    }
+    if let Some(ref url) = task.url {
+        println!("URL:      {url}");
+    }
+    Ok(())
+}
+
+pub async fn cmd_edit(args: EditArgs) -> Result<()> {
+    let client = DaemonClient::default_dir();
+    client.ensure_running().await?;
+    let snapshot = match client.request(&RpcRequest::Snapshot).await? {
+        RpcMessage::Ok {
+            snapshot: Some(s), ..
+        } => s,
+        _ => return Err(anyhow!("Could not read snapshot from daemon")),
+    };
+    let store = LocalStore {
+        data_dir: data_dir(),
+        snapshot,
+        queue: Vec::new(),
+    };
+    let task = store
+        .find_task_by_ref(&args.id)
+        .ok_or_else(|| anyhow!("Task not found: {}", args.id))?;
+
+    let mut changes = Vec::new();
+
+    if let Some(ref title) = args.title {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("Title cannot be empty"));
+        }
+        changes.push(TaskChange::Title(trimmed.to_string()));
+    }
+    if let Some(ref st_str) = args.status {
+        let st = TaskStatus::from_str_opt(st_str).ok_or_else(|| {
+            anyhow!("Invalid status `{st_str}` (expected open|ready|started|blocked|review|done)")
+        })?;
+        changes.extend(task.status_changes(st, Utc::now()));
+    }
+    if let Some(ref pri_str) = args.priority {
+        if pri_str.trim().eq_ignore_ascii_case("none") {
+            changes.push(TaskChange::Priority(None));
+        } else {
+            let pri = Priority::from_str_loose(pri_str).ok_or_else(|| {
+                anyhow!("Invalid priority `{pri_str}` (expected high|medium|low|none)")
+            })?;
+            changes.push(TaskChange::Priority(Some(pri)));
+        }
+    }
+    if let Some(ref hz_str) = args.horizon {
+        let hz = Horizon::from_str_opt(hz_str)
+            .ok_or_else(|| anyhow!("Invalid horizon `{hz_str}` (expected daily|long-term)"))?;
+        changes.push(TaskChange::Horizon(hz));
+        if hz == Horizon::LongTerm && args.due.is_none() {
+            changes.push(TaskChange::Date(None));
+        }
+    }
+    if let Some(ref due_str) = args.due {
+        if due_str.trim().eq_ignore_ascii_case("none") {
+            changes.push(TaskChange::Date(None));
+        } else {
+            let day = NaiveDate::parse_from_str(due_str.trim(), "%Y-%m-%d")
+                .map_err(|_| anyhow!("Invalid --due date `{due_str}` (expected YYYY-MM-DD or none)"))?;
+            changes.push(TaskChange::Date(Some(TaskDate::all_day_local(day))));
+        }
+    }
+    if args.clear_note {
+        changes.push(TaskChange::Notes(None));
+    } else if let Some(ref note) = args.note {
+        let val = if note.trim().is_empty() {
+            None
+        } else {
+            Some(note.clone())
+        };
+        changes.push(TaskChange::Notes(val));
+    }
+    if let Some(ref parent_str) = args.parent {
+        if parent_str.trim().eq_ignore_ascii_case("none") {
+            changes.push(TaskChange::ParentId(None));
+        } else {
+            let resolved = store
+                .find_task_by_ref(parent_str)
+                .map(|t| t.id)
+                .unwrap_or_else(|| parent_str.clone());
+            changes.push(TaskChange::ParentId(Some(resolved)));
+        }
+    }
+
+    if changes.is_empty() {
+        return Err(anyhow!("No fields specified to edit (see `yatd edit --help`)"));
+    }
+
+    match client
+        .request(&RpcRequest::UpdateTask {
+            task_id: task.id,
+            changes,
+        })
+        .await?
+    {
+        RpcMessage::Ok { task: Some(t), .. } => {
+            maybe_flush_after_write(&client, args.wait).await?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&t)?);
+            } else {
+                println!("Updated [{}] {}", t.display_id(), t.title);
             }
         }
         RpcMessage::Err { error } => return Err(anyhow!(error)),
@@ -750,6 +1128,39 @@ pub async fn cmd_projects(cmd: ProjectsCommand) -> Result<()> {
             }
         }
         ProjectsCommand::Create { name, kind } => {
+            let pk = match kind.as_deref() {
+                Some("global") => ProjectKind::Global,
+                Some("personal") => ProjectKind::Personal,
+                _ => ProjectKind::Project,
+            };
+            let client = DaemonClient::default_dir();
+            if client.request(&RpcRequest::Ping).await.is_ok() {
+                match client
+                    .request(&RpcRequest::CreateProject {
+                        name: name.clone(),
+                        kind: Some(pk),
+                    })
+                    .await?
+                {
+                    RpcMessage::Ok {
+                        snapshot: Some(snap),
+                        ..
+                    } => {
+                        let created_id = snap
+                            .settings
+                            .projects
+                            .iter()
+                            .rev()
+                            .find(|p| p.name.eq_ignore_ascii_case(&name))
+                            .map(|p| p.data_source_id.as_str())
+                            .unwrap_or("-");
+                        println!("Created project `{name}` ({created_id})");
+                        return Ok(());
+                    }
+                    RpcMessage::Err { error } => return Err(anyhow!(error)),
+                    _ => {}
+                }
+            }
             let cfg = LocalConfig::load(&config_dir())?;
             let transport = build_transport(&cfg)
                 .ok_or_else(|| anyhow!("No Notion credentials configured."))?;
@@ -757,11 +1168,6 @@ pub async fn cmd_projects(cmd: ProjectsCommand) -> Result<()> {
             let engine = SyncEngine::new(Arc::clone(&transport));
             engine.ensure_initialized(&mut store).await?;
             let root = engine.resolve_root_page_id(&mut store).await?;
-            let pk = match kind.as_deref() {
-                Some("global") => ProjectKind::Global,
-                Some("personal") => ProjectKind::Personal,
-                _ => ProjectKind::Project,
-            };
             let proj = NotionSource::create_project(&name, pk, &root, transport.as_ref()).await?;
             store.snapshot.settings.projects.push(proj.clone());
             store.snapshot.settings.updated_at = Some(Utc::now());
@@ -776,6 +1182,28 @@ pub async fn cmd_projects(cmd: ProjectsCommand) -> Result<()> {
                 .remote_slug
                 .clone()
                 .ok_or_else(|| anyhow!("Git repo has no `origin` remote"))?;
+
+            let client = DaemonClient::default_dir();
+            if client.request(&RpcRequest::Ping).await.is_ok() {
+                match client
+                    .request(&RpcRequest::BindRepo {
+                        project: project.clone(),
+                        remote: remote.clone(),
+                        repo_name: repo.repo_name.clone(),
+                    })
+                    .await?
+                {
+                    RpcMessage::Ok {
+                        message: Some(bound_name),
+                        ..
+                    } => {
+                        println!("Bound `{remote}` -> `{bound_name}`");
+                        return Ok(());
+                    }
+                    RpcMessage::Err { error } => return Err(anyhow!(error)),
+                    _ => {}
+                }
+            }
 
             let cfg = LocalConfig::load(&config_dir())?;
             let transport = build_transport(&cfg)
@@ -818,6 +1246,17 @@ pub async fn cmd_projects(cmd: ProjectsCommand) -> Result<()> {
             }
         }
         ProjectsCommand::InitLists => {
+            let client = DaemonClient::default_dir();
+            if client.request(&RpcRequest::Ping).await.is_ok() {
+                match client.request(&RpcRequest::InitLists).await? {
+                    RpcMessage::Ok { .. } => {
+                        println!("Initialized Global and Personal lists.");
+                        return Ok(());
+                    }
+                    RpcMessage::Err { error } => return Err(anyhow!(error)),
+                    _ => {}
+                }
+            }
             let cfg = LocalConfig::load(&config_dir())?;
             let transport = build_transport(&cfg)
                 .ok_or_else(|| anyhow!("No Notion credentials configured."))?;
@@ -852,6 +1291,90 @@ pub fn cmd_auth(cmd: AuthCommand) -> Result<()> {
             Some(ResolvedAuth::NtnCli(p)) => println!("Authenticated via ntn CLI ({}).", p.display()),
             None => println!("Not authenticated. Run `yatd auth set-token <token>` or `ntn login`."),
         },
+    }
+    Ok(())
+}
+
+pub async fn cmd_config(cmd: ConfigCommand) -> Result<()> {
+    let dir = config_dir();
+    match cmd {
+        ConfigCommand::Show { json } => {
+            let cfg = LocalConfig::load(&dir)?;
+            let auth_mode = match resolve_auth(&cfg) {
+                Some(ResolvedAuth::Token(_)) => "token",
+                Some(ResolvedAuth::NtnCli(_)) => "ntn",
+                None => "none",
+            };
+            if json {
+                let payload = serde_json::json!({
+                    "configDir": dir.display().to_string(),
+                    "connection": cfg.connection,
+                    "authMode": auth_mode,
+                    "maskedToken": cfg.masked_token(),
+                    "pollSeconds": cfg.poll_seconds,
+                    "dayStartHour": cfg.day_start_hour,
+                    "rootPageId": cfg.root_page_id,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!("Config dir:     {}", dir.display());
+                println!("Auth mode:      {auth_mode}");
+                if let Some(masked) = cfg.masked_token() {
+                    println!("Saved token:    {masked}");
+                }
+                println!("Poll seconds:   {}s", cfg.poll_seconds);
+                println!("Day start hour: {:02}:00", cfg.day_start_hour);
+                if let Some(ref root) = cfg.root_page_id {
+                    println!("Root page ID:   {root}");
+                }
+            }
+        }
+        ConfigCommand::Set {
+            poll_seconds,
+            day_start_hour,
+        } => {
+            if poll_seconds.is_none() && day_start_hour.is_none() {
+                return Err(anyhow!("Specify --poll-seconds and/or --day-start-hour"));
+            }
+            if let Some(dsh) = day_start_hour {
+                if !(0..=23).contains(&dsh) {
+                    return Err(anyhow!("--day-start-hour must be between 0 and 23"));
+                }
+            }
+            let client = DaemonClient::default_dir();
+            if client.request(&RpcRequest::Ping).await.is_ok() {
+                match client
+                    .request(&RpcRequest::SetConfig {
+                        poll_seconds,
+                        day_start_hour,
+                    })
+                    .await?
+                {
+                    RpcMessage::Ok { .. } => {
+                        let cfg = LocalConfig::load(&dir)?;
+                        println!(
+                            "Updated config (poll_seconds={}s, day_start_hour={:02}:00)",
+                            cfg.poll_seconds, cfg.day_start_hour
+                        );
+                        return Ok(());
+                    }
+                    RpcMessage::Err { error } => return Err(anyhow!(error)),
+                    _ => {}
+                }
+            }
+            let mut cfg = LocalConfig::load(&dir)?;
+            if let Some(ps) = poll_seconds {
+                cfg.poll_seconds = ps.max(5);
+            }
+            if let Some(dsh) = day_start_hour {
+                cfg.day_start_hour = dsh;
+            }
+            cfg.save(&dir)?;
+            println!(
+                "Updated config (poll_seconds={}s, day_start_hour={:02}:00)",
+                cfg.poll_seconds, cfg.day_start_hour
+            );
+        }
     }
     Ok(())
 }

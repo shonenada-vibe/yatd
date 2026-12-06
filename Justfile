@@ -125,6 +125,10 @@ cli-test:
 cli-install:
     cargo install --path cli/yatd-cli --force
 
+# Install the embedded YATD agent SKILL.md into ~/.agents/skills/yatd/SKILL.md (or pass target=all/claude/codex).
+skill-install target="agents": cli-build
+    cli/target/release/yatd skill install --target {{target}}
+
 # Link this repository as a local Herdr plugin.
 herdr-link: cli-build
     herdr plugin link .
@@ -143,10 +147,14 @@ desktop-build:
 desktop-test:
     npm --prefix desktop test
 
-# Package macOS .dmg/.zip installer.
+# Package macOS .dmg/.zip installer (bundles release yatd daemon).
 desktop-package-mac: cli-build
     npm --prefix desktop run package:mac
 
-# Package Windows .exe/.nsis installer.
-desktop-package-win:
+# Package Windows .exe/.nsis installer (build release yatd.exe on Windows first with `just cli-build`).
+desktop-package-win: cli-build
     npm --prefix desktop run package:win
+
+# Package Linux AppImage/.deb installer (bundles release yatd daemon).
+desktop-package-linux: cli-build
+    npm --prefix desktop run package:linux

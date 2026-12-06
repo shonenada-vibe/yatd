@@ -1,0 +1,96 @@
+---
+name: yatd
+description: Manage YATD (Yet Another ToDo) tasks synced remotely with Notion across multiple devices using the standalone `yatd` CLI. Use when asked to list, inspect, create, slice, update status, edit, sync, or delete tasks from a headless or desktop terminal.
+---
+
+# YATD CLI Skill
+
+Use `yatd` to read and mutate the user's shared Notion-backed todo list from any machine (headless servers, SSH sessions, or desktops).
+
+## 1. Preflight & Auth Check
+
+Before mutating tasks, verify `yatd` is installed and authenticated:
+
+```sh
+yatd auth status
+```
+
+- If not authenticated, ask the user to configure Notion credentials (`yatd auth set-token <token>` or export `YATD_NOTION_TOKEN`), or run `ntn login`.
+- **Never** print, echo, or log `YATD_NOTION_TOKEN`, `config.toml` tokens, or raw credentials.
+
+## 2. Reading Tasks
+
+Always pass `--json` when parsing output, and pass `--sync` when you need the freshest state from Notion:
+
+```sh
+yatd ls --all --sync --json            # all projects + Global + Personal
+yatd ls --daily --json                 # Daily (1-day) tasks only
+yatd ls --long-term --json             # Long-term milestones only
+yatd ls --needs-me --json              # Blocked, Review, or Overdue tasks
+yatd ls --global --json                # Global minor reminders
+yatd ls --personal --json              # Personal minor reminders
+yatd ls -p <project> --json            # Specific project (name, ID, or "." for git repo)
+yatd show <ID> --sync --json           # Full task details, parent, and child slices
+yatd projects list --json              # List available projects and short keys
+```
+
+Task IDs accept the `shortId` (e.g. `YATD-12` or `550e84`), unique hex prefix, or full UUID.
+
+## 3. Creating & Slicing Tasks
+
+Always pass `--wait --json` on writes so the local `yatd daemon` flushes the mutation to Notion before returning:
+
+```sh
+yatd add "Fix OAuth refresh !h" --wait --json
+yatd add "Ship v2 milestone" --long-term --due 2026-12-20 --wait --json
+yatd add "Renew domain" -g --wait --json                    # Global list
+yatd add "Buy coffee beans" -P --wait --json                # Personal list
+yatd add "Write migration" -p backend --notes "Add index" --wait --json
+yatd slice <PARENT_ID> "Write token tests" --wait --json    # 1-day child slice for Today
+```
+
+Supported quick-add tokens inside the title string:
+- `@HH:mm` or `@HH:mm-HH:mm` (time block today), `^HH:mm` (planned start)
+- `!h` / `!m` / `!l` (priority), `*daily` / `*weekdays` (repeat), `~` (no date)
+- `+lt` (Long-term), `#g` (Global), `#p` (Personal), `#<project>`, `><PARENT_ID>`, `?<status>`
+
+## 4. Updating Status & Fields
+
+Valid task statuses: `open`, `ready`, `started`, `blocked`, `review`, `done`.
+
+```sh
+yatd status <ID> started --wait --json
+yatd status <ID> blocked --note "Waiting on API key" --wait --json
+yatd status <ID> review --wait --json
+yatd start <ID> --wait --json
+yatd done <ID> --wait --json
+yatd reopen <ID> --wait --json
+yatd edit <ID> --title "New title" --priority high --horizon daily --due 2026-12-10 --wait --json
+yatd note <ID> "Updated context" --wait --json
+yatd carry-over <ID> --wait --json
+```
+
+## 5. Deleting Tasks
+
+Deletion trashes the task in Notion. **Always inspect the exact task first** (`yatd show <ID> --json` or `yatd ls --all --json`) so you never delete the wrong item:
+
+```sh
+yatd show <ID> --json
+yatd rm <ID> --wait --json
+```
+
+## 6. Sync & Configuration
+
+```sh
+yatd sync --json                       # delta sync with Notion
+yatd sync --full --json                # full reconcile across all Notion databases
+yatd config show --json                # inspect masked auth mode, pollSeconds, dayStartHour
+yatd config set --poll-seconds 15      # tune daemon background sync interval (min 5s)
+```
+
+## 7. Guardrails
+
+- Always use `--json` when reading or updating tasks from an agent.
+- Always use `--wait` on mutating commands (`add`, `slice`, `status`, `start`, `done`, `reopen`, `edit`, `note`, `carry-over`, `rm`) on headless or ephemeral machines so changes reach Notion immediately instead of sitting only in the local queue.
+- Never leak or print Notion tokens (`config.toml` or `YATD_NOTION_TOKEN`).
+- Verify task IDs with `yatd ls` or `yatd show` before calling `yatd rm`.

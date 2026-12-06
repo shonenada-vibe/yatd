@@ -248,12 +248,21 @@ impl LocalStore {
         }
 
         // 2. Display ID or unique UUID hex prefix
-        let clean_needle: String = lower.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+        let needle_stripped = lower.strip_prefix("local-").unwrap_or(&lower);
+        let clean_needle: String = needle_stripped
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .collect();
         if clean_needle.len() >= 3 {
             let matches: Vec<&&TodoTask> = all
                 .iter()
                 .filter(|t| {
-                    let clean_id: String = t.id.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+                    let raw_id = t.id.strip_prefix("local-").unwrap_or(&t.id);
+                    let clean_id: String = raw_id
+                        .to_ascii_lowercase()
+                        .chars()
+                        .filter(|c| c.is_ascii_hexdigit())
+                        .collect();
                     clean_id.starts_with(&clean_needle) || t.display_id().eq_ignore_ascii_case(needle)
                 })
                 .collect();

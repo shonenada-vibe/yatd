@@ -43,7 +43,10 @@ export function getRuntimeDir(): string {
   return path.join(os.homedir(), ".yatd");
 }
 
-export function locateYatdBinary(appRoot?: string): string {
+export function locateYatdBinary(
+  appRoot?: string,
+  resourcesPath: string | undefined = process.resourcesPath,
+): string {
   const envBin = process.env.YATD_BIN?.trim();
   if (envBin && fs.existsSync(envBin)) {
     return envBin;
@@ -51,6 +54,8 @@ export function locateYatdBinary(appRoot?: string): string {
 
   const exeName = process.platform === "win32" ? "yatd.exe" : "yatd";
   const candidates = [
+    resourcesPath ? path.join(resourcesPath, "bin", exeName) : null,
+    appRoot ? path.resolve(appRoot, "resources", "bin", exeName) : null,
     appRoot ? path.resolve(appRoot, "..", "cli", "target", "release", exeName) : null,
     appRoot ? path.resolve(appRoot, "..", "cli", "target", "debug", exeName) : null,
     path.join(os.homedir(), ".cargo", "bin", exeName),

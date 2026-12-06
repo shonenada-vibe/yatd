@@ -403,4 +403,53 @@ exit 1
         assert_eq!(derive_id_prefix("very-long-project-name", ProjectKind::Project), "VERY-LONG-");
         assert_eq!(derive_id_prefix("12345", ProjectKind::Project), "PRJ");
     }
+
+    #[test]
+    fn local_id_display_and_lookup_strip_prefix() {
+        let dir = std::env::temp_dir().join(format!("yatd-id-test-{}", Uuid::new_v4()));
+        let mut store = LocalStore::load(&dir).unwrap();
+        let mut task = TodoTask::new_draft("Local task");
+        task.id = "local-550e8400-e29b-41d4-a716-446655440000".into();
+        store.snapshot.open.push(task.clone());
+
+        assert_eq!(task.display_id(), "550e84");
+        assert_eq!(
+            store.find_task_by_ref("550e84").map(|t| t.id),
+            Some("local-550e8400-e29b-41d4-a716-446655440000".into())
+        );
+        assert_eq!(
+            store
+                .find_task_by_ref("local-550e8400-e29b-41d4-a716-446655440000")
+                .map(|t| t.id),
+            Some("local-550e8400-e29b-41d4-a716-446655440000".into())
+        );
+        assert_eq!(
+            store.find_task_by_ref("550E8400").map(|t| t.id),
+            Some("local-550e8400-e29b-41d4-a716-446655440000".into())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn priority_from_str_loose_and_masked_token() {
+        assert_eq!(Priority::from_str_loose("h"), Some(Priority::High));
+        assert_eq!(Priority::from_str_loose("HIGH"), Some(Priority::High));
+        assert_eq!(Priority::from_str_loose("1"), Some(Priority::High));
+        assert_eq!(Priority::from_str_loose("med"), Some(Priority::Medium));
+        assert_eq!(Priority::from_str_loose("2"), Some(Priority::Medium));
+        assert_eq!(Priority::from_str_loose("L"), Some(Priority::Low));
+        assert_eq!(Priority::from_str_loose("3"), Some(Priority::Low));
+        assert_eq!(Priority::from_str_loose("invalid"), None);
+
+        let mut cfg = LocalConfig::default();
+        assert_eq!(cfg.poll_seconds, 20);
+        assert_eq!(cfg.masked_token(), None);
+
+        cfg.token = Some("short".into());
+        assert_eq!(cfg.masked_token(), Some("***".into()));
+
+        cfg.token = Some("ntn_1234567890abcdef".into());
+        assert_eq!(cfg.masked_token(), Some("ntn_12...cdef".into()));
+    }
 }

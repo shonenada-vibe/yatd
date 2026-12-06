@@ -148,9 +148,11 @@ Someday idea ~
 
 - `YATDCore/`: Swift package with the models, Notion JSON coding, `Planner` (ranking/recurrence/rollover), `QuickAdd` and `NtnCLISource`. All UI-free and unit-tested.
 - `YATD/`: the SwiftUI/AppKit app (`TaskStore`, floating panel, menu bar, settings).
-- `cli/`: Rust workspace (`yatd-core` + `yatd-cli`) providing the `yatd` CLI, local sync daemon, and multi-pane Herdr TUI.
-- `desktop/`: Electron + React + TypeScript GUI for macOS and Windows connected to `yatd daemon`.
-- `herdr-plugin.toml`: Herdr plugin manifest.
+- `cli/`: Rust workspace (`yatd-core` + `yatd-cli`) providing the standalone `yatd` CLI, local sync daemon, real-time TUI, and optional Herdr integration.
+- `skills/yatd/SKILL.md`: Agent Skill definition embedded into `yatd skill` for AI agents on headless machines.
+- `scripts/install-cli.sh`: Standalone headless CLI installer (no GUI, Herdr, or Xcode required).
+- `desktop/`: Electron + React + TypeScript GUI for macOS, Windows, and Linux with bundled `yatd` daemon.
+- `herdr-plugin.toml`: Optional Herdr plugin manifest.
 
 Data access goes through the `TaskSource` protocol, so a direct REST/OAuth source can replace `ntn` later. The app is unsandboxed because it runs `ntn` as a subprocess.
 
@@ -230,26 +232,53 @@ description = "YATD Quick Capture"
 ### CLI & Agent Usage
 
 ```sh
-yatd ls --json                                  # auto-scoped by git repo (or Global/Personal)
-yatd add "Fix OAuth refresh !h"                 # Daily task today
-yatd add --long-term "Auth v2" --due 2026-12-20 # Long-term milestone
-yatd add -g "Renew domain"                      # Global minor task (#g)
-yatd add -P "Buy coffee beans"                  # Personal minor task (#p)
-yatd slice <ID> "Write token tests"             # 1-day child slice linked to a Long-term task
-yatd status <ID> blocked --note "Waiting on API key"
+yatd ls --all --sync --json                     # all projects + Global/Personal, synced from Notion
+yatd show <ID> --json                           # inspect full task details, parent, and child slices
+yatd add "Fix OAuth refresh !h" --wait --json   # Daily task today, flushed to Notion immediately
+yatd add --long-term "Auth v2" --due 2026-12-20 --wait --json
+yatd add -g "Renew domain" --wait               # Global minor task (#g)
+yatd add -P "Buy coffee beans" --wait           # Personal minor task (#p)
+yatd slice <ID> "Write token tests" --wait      # 1-day child slice linked to a Long-term task
+yatd status <ID> blocked --note "Waiting on API key" --wait
+yatd edit <ID> --priority high --due 2026-12-10 --wait
+yatd rm <ID> --wait --json                      # trash task in Notion
 ```
 
-## Electron Desktop App (macOS & Windows)
+## Headless CLI & Agent Skill (no GUI / no Herdr)
 
-`desktop/` provides a unified macOS + Windows GUI (Full Board + Always-on-Top Floating Mini Panel + System Tray) wired directly to `yatd daemon` so desktop windows and Herdr TUI panes stay in sync live:
+Install only the standalone `yatd` CLI + background daemon on headless Linux/macOS machines (no desktop GUI, Herdr, or Xcode required):
+
+```sh
+./scripts/install-cli.sh --token ntn_... --with-skill
+# Or customize skill target / install prefix:
+yatd skill install --target all                 # installs to ~/.agents/skills & ~/.claude/skills (plus codex/antigravity if present)
+yatd skill status                               # inspect installed SKILL.md status
+yatd config show                                # verify auth mode (masked token) and poll interval
+yatd config set --poll-seconds 15               # adjust daemon background Notion poll interval (min 5s)
+```
+
+Agents on headless machines can use the installed `yatd` skill (`skills/yatd/SKILL.md`), passing `--json` for structured output and `--wait` (or `YATD_WAIT=1`) on mutations so changes flush to Notion before the command exits.
+
+## Standalone Real-Time TUI
+
+Run `yatd` (with no arguments) on any machine to open the standalone live-synced TUI across all projects (`yatd tui --scope .` scopes to the current git repo):
+
+- **Live sync & auto-reconnect:** header displays `● live` / `○ offline`, last sync timestamp (`HH:MM:SS`), pending count, and active filters; if the daemon restarts, the TUI automatically reconnects.
+- **Two-pane inspector:** terminals `>= 90` columns wide show a live **Task Details** pane on the right (narrow panes/splits automatically stay single-column).
+- **Keybindings:** `j`/`k` move · `Tab`/`1-4` switch views · `Space`/`x` done/reopen · `p` start · `s` cycle status · `!` cycle priority · `h` toggle Daily/Long-term · `a` quick-add · `e` edit title · `n` edit note · `S` slice · `c` carry over · `d`/`Del` delete (with confirmation) · `/` search/filter · `f` Needs-Me · `P` cycle project · `r`/`R` sync/full reconcile · `?` help · `q` quit.
+
+## Electron Desktop App (macOS, Windows & Linux)
+
+`desktop/` provides a self-contained desktop GUI (Full Board + Always-on-Top Floating Mini Panel + System Tray) that bundles `yatd` inside its installer (`desktop/scripts/stage-daemon.mjs`) so work computers only need the desktop app installed:
 
 ```sh
 npm install --prefix desktop   # first time
 just desktop-dev               # launch Vite + Electron dev window
 just desktop-build             # typecheck + bundle main/preload/renderer
 just desktop-test              # run Vitest unit tests
-just desktop-package-mac       # build macOS .dmg / .zip in desktop/release/
-just desktop-package-win       # build Windows NSIS / portable in desktop/release/
+just desktop-package-mac       # stage daemon + build macOS .dmg / .zip in desktop/release/
+just desktop-package-win       # stage daemon + build Windows NSIS / portable in desktop/release/
+just desktop-package-linux     # stage daemon + build Linux AppImage / .deb in desktop/release/
 ```
 
-Shortcuts: **⌥⌘Y / Ctrl+Alt+Y** toggles the floating mini panel, **⌥⌘B / Ctrl+Alt+B** focuses the main board.
+Shortcuts: **⌥⌘Y / Ctrl+Alt+Y** toggles the floating mini panel, **⌥⌘B / Ctrl+Alt+B** focuses the main board. You can configure the daemon's real-time sync interval (`10s`–`60s`) inside **Settings**.

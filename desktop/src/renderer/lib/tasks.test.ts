@@ -1,6 +1,9 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { createNdjsonParser } from "../../main/daemon";
+import { createNdjsonParser, locateYatdBinary } from "../../main/daemon";
 import type { TodoTask } from "../types";
 import {
   computeChildProgress,
@@ -84,5 +87,28 @@ describe("task ranking and progress helpers", () => {
 
     const progress = computeChildProgress([ltStarted, childDone, childOpen]);
     expect(progress.get("lt-started")).toEqual({ done: 1, total: 2 });
+  });
+});
+
+describe("locateYatdBinary", () => {
+  it("prioritizes bundled resourcesPath/bin/<exe> over fallback paths", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "yatd-bin-test-"));
+    const resourcesDir = path.join(tmpRoot, "resources");
+    const appRoot = path.join(tmpRoot, "app");
+    const exeName = process.platform === "win32" ? "yatd.exe" : "yatd";
+
+    const bundledBin = path.join(resourcesDir, "bin", exeName);
+    const localResourcesBin = path.join(appRoot, "resources", "bin", exeName);
+    fs.mkdirSync(path.dirname(bundledBin), { recursive: true });
+    fs.mkdirSync(path.dirname(localResourcesBin), { recursive: true });
+    fs.writeFileSync(bundledBin, "bundled");
+    fs.writeFileSync(localResourcesBin, "local");
+
+    try {
+      expect(locateYatdBinary(appRoot, resourcesDir)).toBe(bundledBin);
+      expect(locateYatdBinary(appRoot, path.join(tmpRoot, "missing"))).toBe(localResourcesBin);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

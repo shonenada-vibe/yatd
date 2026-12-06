@@ -12,8 +12,10 @@
     "build:renderer": "vite build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "package:mac": "npm run build && electron-builder --mac",
-    "package:win": "npm run build && electron-builder --win"
+    "stage:daemon": "node scripts/stage-daemon.mjs",
+    "package:mac": "npm run stage:daemon && npm run build && electron-builder --mac",
+    "package:win": "npm run stage:daemon && npm run build && electron-builder --win",
+    "package:linux": "npm run stage:daemon && npm run build && electron-builder --linux"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",
@@ -45,6 +47,12 @@
       "dist/**/*",
       "dist-electron/**/*"
     ],
+    "extraResources": [
+      {
+        "from": "resources/bin",
+        "to": "bin"
+      }
+    ],
     "mac": {
       "category": "public.app-category.productivity",
       "target": [
@@ -56,6 +64,13 @@
       "target": [
         "nsis",
         "portable"
+      ]
+    },
+    "linux": {
+      "category": "Utility",
+      "target": [
+        "AppImage",
+        "deb"
       ]
     }
   }

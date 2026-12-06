@@ -5,22 +5,26 @@ import type { AuthMode, ProjectKind } from "../types";
 
 interface SettingsModalProps {
   authMode: AuthMode;
+  pollSeconds: number;
   platform: NodeJS.Platform;
   isSyncing: boolean;
   onClose: () => void;
   onSaveToken: (token: string) => Promise<void>;
   onInitLists: () => Promise<void>;
   onCreateProject: (name: string, kind?: ProjectKind) => Promise<void>;
+  onSetPollSeconds: (seconds: number) => Promise<void>;
 }
 
 export function SettingsModal({
   authMode,
+  pollSeconds,
   platform,
   isSyncing,
   onClose,
   onSaveToken,
   onInitLists,
   onCreateProject,
+  onSetPollSeconds,
 }: SettingsModalProps) {
   const [token, setToken] = useState("");
   const [projectName, setProjectName] = useState("");
@@ -105,6 +109,26 @@ export function SettingsModal({
             >
               Create
             </button>
+          </div>
+        </div>
+
+        <div className="field-group">
+          <div className="field-label">Real-time Sync Interval</div>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+            <span style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
+              How often the local daemon polls Notion for updates from other devices.
+            </span>
+            <select
+              className="panel-select"
+              value={pollSeconds}
+              onChange={(e) => void onSetPollSeconds(Number(e.target.value))}
+            >
+              <option value={10}>10s</option>
+              <option value={15}>15s</option>
+              <option value={20}>20s</option>
+              <option value={30}>30s</option>
+              <option value={60}>60s</option>
+            </select>
           </div>
         </div>
 

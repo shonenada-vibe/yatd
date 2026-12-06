@@ -412,9 +412,9 @@ export function BoardApp() {
         </header>
 
         <div className="workspace-scroll">
-          {(store.actionError || snapshot?.lastError) && (
+          {(store.actionError || snapshot?.lastError || (!store.connection.connected && store.connection.error)) && (
             <div className="banner error">
-              <span>{store.actionError ?? snapshot?.lastError}</span>
+              <span>{store.actionError ?? snapshot?.lastError ?? store.connection.error}</span>
               {store.actionError && (
                 <button type="button" className="icon-btn" onClick={store.clearError}>
                   <X size={14} />
@@ -662,12 +662,14 @@ export function BoardApp() {
       {showSettings && (
         <SettingsModal
           authMode={store.authMode}
+          pollSeconds={store.pollSeconds}
           platform={store.platform}
           isSyncing={store.isSyncing}
           onClose={() => setShowSettings(false)}
           onSaveToken={store.setToken}
           onInitLists={store.initLists}
           onCreateProject={store.createProject}
+          onSetPollSeconds={store.setPollSeconds}
         />
       )}
     </div>

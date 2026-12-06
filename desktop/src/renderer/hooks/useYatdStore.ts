@@ -16,6 +16,7 @@ export function useYatdStore() {
     error: null,
   });
   const [authMode, setAuthMode] = useState<AuthMode>("none");
+  const [pollSeconds, setPollSecondsState] = useState<number>(20);
   const [isSyncing, setIsSyncing] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [platform, setPlatform] = useState<NodeJS.Platform>("darwin");
@@ -39,6 +40,16 @@ export function useYatdStore() {
     void window.yatd.getPlatform().then((p) => {
       if (active) setPlatform(p);
     });
+
+    void window.yatd
+      .getConfig()
+      .then((cfg) => {
+        if (!active) return;
+        setPollSecondsState(cfg.pollSeconds);
+      })
+      .catch(() => {
+        // Ignore config fetch error while daemon starts
+      });
 
     void window.yatd
       .authStatus()
@@ -190,10 +201,21 @@ export function useYatdStore() {
     [runAction],
   );
 
+  const setPollSeconds = useCallback(
+    async (seconds: number) => {
+      const cfg = await runAction(() => window.yatd.setPollSeconds(seconds));
+      if (cfg) {
+        setPollSecondsState(cfg.pollSeconds);
+      }
+    },
+    [runAction],
+  );
+
   return {
     snapshot,
     connection,
     authMode,
+    pollSeconds,
     isSyncing,
     actionError,
     clearError: () => setActionError(null),
@@ -210,5 +232,6 @@ export function useYatdStore() {
     setToken,
     initLists,
     createProject,
+    setPollSeconds,
   };
 }

@@ -26,6 +26,8 @@ const api: YatdBridge = {
   initLists: () => ipcRenderer.invoke("yatd:initLists"),
   createProject: (name: string, kind?: ProjectKind) =>
     ipcRenderer.invoke("yatd:createProject", name, kind),
+  getConfig: () => ipcRenderer.invoke("yatd:getConfig"),
+  setPollSeconds: (pollSeconds: number) => ipcRenderer.invoke("yatd:setPollSeconds", pollSeconds),
   openExternal: (url: string) => ipcRenderer.invoke("yatd:openExternal", url),
   togglePanel: () => ipcRenderer.invoke("yatd:togglePanel"),
   openBoard: () => ipcRenderer.invoke("yatd:openBoard"),

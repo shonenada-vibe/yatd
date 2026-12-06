@@ -202,6 +202,33 @@ function registerIpcHandlers(): void {
     return resp.snapshot ?? latestSnapshot;
   });
 
+  ipcMain.handle("yatd:getConfig", async () => {
+    await daemon.ensureRunning();
+    const resp = await daemon.request({ method: "get_config" });
+    if (resp.snapshot) broadcastSnapshot(resp.snapshot);
+    const parsed = resp.message ? (JSON.parse(resp.message) as { pollSeconds?: number; dayStartHour?: number; authMode?: AuthMode }) : {};
+    return {
+      pollSeconds: parsed.pollSeconds ?? 20,
+      dayStartHour: parsed.dayStartHour ?? 4,
+      authMode: parsed.authMode ?? "none",
+    };
+  });
+
+  ipcMain.handle("yatd:setPollSeconds", async (_event, pollSeconds: number) => {
+    await daemon.ensureRunning();
+    const resp = await daemon.request({
+      method: "set_config",
+      poll_seconds: pollSeconds,
+    });
+    if (resp.snapshot) broadcastSnapshot(resp.snapshot);
+    const parsed = resp.message ? (JSON.parse(resp.message) as { pollSeconds?: number; dayStartHour?: number; authMode?: AuthMode }) : {};
+    return {
+      pollSeconds: parsed.pollSeconds ?? pollSeconds,
+      dayStartHour: parsed.dayStartHour ?? 4,
+      authMode: parsed.authMode ?? "none",
+    };
+  });
+
   ipcMain.handle("yatd:openExternal", async (_event, url: string) => {
     if (url.startsWith("https://") || url.startsWith("http://")) {
       await shell.openExternal(url);

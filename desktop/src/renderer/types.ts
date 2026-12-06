@@ -91,6 +91,12 @@ export interface DaemonConnectionState {
   error?: string | null;
 }
 
+export interface DaemonConfig {
+  pollSeconds: number;
+  dayStartHour: number;
+  authMode?: AuthMode;
+}
+
 export interface QuickAddPayload {
   text: string;
   defaultProjectId?: string | null;
@@ -112,6 +118,8 @@ export interface YatdBridge {
   setToken: (token: string) => Promise<StoreSnapshot>;
   initLists: () => Promise<StoreSnapshot>;
   createProject: (name: string, kind?: ProjectKind) => Promise<StoreSnapshot>;
+  getConfig: () => Promise<DaemonConfig>;
+  setPollSeconds: (pollSeconds: number) => Promise<DaemonConfig>;
   openExternal: (url: string) => Promise<void>;
   togglePanel: () => Promise<void>;
   openBoard: () => Promise<void>;

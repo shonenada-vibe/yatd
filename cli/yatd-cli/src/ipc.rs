@@ -24,6 +24,7 @@ pub enum RpcRequest {
         #[serde(default)]
         force_full: bool,
     },
+    Flush,
     QuickAdd {
         text: String,
         #[serde(default)]
@@ -66,6 +67,19 @@ pub enum RpcRequest {
         name: String,
         #[serde(default)]
         kind: Option<ProjectKind>,
+    },
+    BindRepo {
+        #[serde(default)]
+        project: Option<String>,
+        remote: String,
+        repo_name: String,
+    },
+    GetConfig,
+    SetConfig {
+        #[serde(default)]
+        poll_seconds: Option<u64>,
+        #[serde(default)]
+        day_start_hour: Option<i32>,
     },
     Shutdown,
 }
@@ -181,7 +195,6 @@ pub async fn run_daemon_with_sync(
     sync_enabled: bool,
 ) -> Result<()> {
     std::fs::create_dir_all(&rt_dir)?;
-    let cfg = LocalConfig::load(&cfg_dir).unwrap_or_default();
     let hub = DaemonHub::new(cfg_dir.clone(), dt_dir, sync_enabled)?;
     let initial_snapshot = {
         let guard = hub.state.lock().await;
@@ -215,7 +228,6 @@ pub async fn run_daemon_with_sync(
         let state = Arc::clone(&hub.state);
         let tx = hub.tx.clone();
         let cfg_dir = cfg_dir.clone();
-        let poll_secs = cfg.poll_seconds.max(15);
         let mut srx = hub.shutdown_tx.subscribe();
 
         tokio::spawn(async move {
@@ -224,8 +236,12 @@ pub async fn run_daemon_with_sync(
             let mut tick_idx: u64 = 0;
             loop {
                 tick_idx = tick_idx.wrapping_add(1);
-                let jitter = (tick_idx % 7) as i64 - 3;
-                let sleep_secs = (poll_secs as i64 + jitter).max(15) as u64;
+                let poll_secs = LocalConfig::load(&cfg_dir)
+                    .unwrap_or_default()
+                    .poll_seconds
+                    .max(5);
+                let jitter = (tick_idx % 5) as i64 - 2;
+                let sleep_secs = (poll_secs as i64 + jitter).max(5) as u64;
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {
                         perform_daemon_sync(&state, &tx, &cfg_dir, false).await;
@@ -346,6 +362,83 @@ async fn perform_daemon_sync(
     err_msg
 }
 
+async fn perform_daemon_flush(
+    state: &Arc<Mutex<DaemonState>>,
+    tx: &broadcast::Sender<StoreSnapshot>,
+    cfg_dir: &Path,
+) -> Option<String> {
+    let (engine, is_empty) = {
+        let mut guard = state.lock().await;
+        let is_empty = guard.store.queue.is_empty();
+        if !guard.sync_enabled {
+            return None;
+        }
+        (ensure_sync_engine(&mut guard, cfg_dir), is_empty)
+    };
+
+    if is_empty {
+        return None;
+    }
+
+    let Some(engine) = engine else {
+        return Some("Notion credentials not configured.".to_string());
+    };
+
+    let mut store_copy = {
+        let guard = state.lock().await;
+        LocalStore {
+            data_dir: guard.dt_dir.clone(),
+            snapshot: guard.store.snapshot.clone(),
+            queue: guard.store.queue.clone(),
+        }
+    };
+    let initial_queue_len = store_copy.queue.len();
+
+    let result = engine.flush_queue(&mut store_copy).await;
+    let mut guard = state.lock().await;
+    let err_msg = match result {
+        Ok(()) => {
+            guard.store.snapshot.open = store_copy.snapshot.open;
+            guard.store.snapshot.done_today = store_copy.snapshot.done_today;
+            if guard.store.queue.len() > initial_queue_len {
+                let extra: Vec<_> = guard.store.queue[initial_queue_len..].to_vec();
+                guard.store.queue = extra;
+            } else {
+                guard.store.queue = store_copy.queue;
+            }
+            guard.store.snapshot.pending_count = guard.store.queue.len();
+            guard.store.snapshot.last_error = None;
+            let _ = guard.store.save();
+            None
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            guard.store.snapshot.last_error = Some(msg.clone());
+            let _ = guard.store.save();
+            Some(msg)
+        }
+    };
+    let _ = tx.send(guard.store.snapshot.clone());
+    err_msg
+}
+
+fn config_json_payload(cfg: &LocalConfig, snap: &StoreSnapshot) -> String {
+    let auth_mode = match resolve_auth(cfg) {
+        Some(ResolvedAuth::Token(_)) => "token",
+        Some(ResolvedAuth::NtnCli(_)) => "ntn",
+        None => "none",
+    };
+    serde_json::json!({
+        "connection": cfg.connection,
+        "authMode": auth_mode,
+        "maskedToken": cfg.masked_token(),
+        "pollSeconds": cfg.poll_seconds,
+        "dayStartHour": cfg.day_start_hour,
+        "rootPageId": cfg.root_page_id.as_ref().or(snap.root_page_id.as_ref()),
+    })
+    .to_string()
+}
+
 async fn handle_connection<R, W>(
     reader: R,
     mut writer: W,
@@ -418,6 +511,17 @@ async fn dispatch_request(
         }
         RpcRequest::Sync { force_full } => {
             if let Some(err) = perform_daemon_sync(state, tx, cfg_dir, force_full).await {
+                return RpcMessage::Err { error: err };
+            }
+            let guard = state.lock().await;
+            RpcMessage::Ok {
+                snapshot: Some(guard.store.snapshot.clone()),
+                task: None,
+                message: None,
+            }
+        }
+        RpcRequest::Flush => {
+            if let Some(err) = perform_daemon_flush(state, tx, cfg_dir).await {
                 return RpcMessage::Err { error: err };
             }
             let guard = state.lock().await;
@@ -827,6 +931,140 @@ async fn dispatch_request(
                 snapshot: Some(snap),
                 task: None,
                 message: None,
+            }
+        }
+        RpcRequest::BindRepo {
+            project,
+            remote,
+            repo_name,
+        } => {
+            let engine = {
+                let mut guard = state.lock().await;
+                ensure_sync_engine(&mut guard, cfg_dir)
+            };
+            let Some(engine) = engine else {
+                return RpcMessage::Err {
+                    error: "Notion credentials not configured.".into(),
+                };
+            };
+            let mut copy = {
+                let guard = state.lock().await;
+                LocalStore {
+                    data_dir: guard.dt_dir.clone(),
+                    snapshot: guard.store.snapshot.clone(),
+                    queue: guard.store.queue.clone(),
+                }
+            };
+            if let Err(e) = engine.ensure_initialized(&mut copy).await {
+                return RpcMessage::Err {
+                    error: e.to_string(),
+                };
+            }
+            let target_name = project.unwrap_or(repo_name);
+            let bound_name = if let Some(existing) = copy
+                .snapshot
+                .settings
+                .projects
+                .iter_mut()
+                .find(|p| p.name.eq_ignore_ascii_case(&target_name) || p.data_source_id == target_name)
+            {
+                if !existing.git_remotes.contains(&remote) {
+                    existing.git_remotes.push(remote);
+                }
+                existing.name.clone()
+            } else {
+                let root = match engine.resolve_root_page_id(&mut copy).await {
+                    Ok(id) => id,
+                    Err(e) => {
+                        return RpcMessage::Err {
+                            error: e.to_string(),
+                        };
+                    }
+                };
+                let mut proj = match NotionSource::create_project(
+                    &target_name,
+                    ProjectKind::Project,
+                    &root,
+                    engine.transport.as_ref(),
+                )
+                .await
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return RpcMessage::Err {
+                            error: e.to_string(),
+                        };
+                    }
+                };
+                proj.git_remotes.push(remote);
+                let name = proj.name.clone();
+                copy.snapshot.settings.projects.push(proj);
+                name
+            };
+            copy.snapshot.settings.updated_at = Some(Utc::now());
+            if let Err(e) = engine.sync(&mut copy, false).await {
+                return RpcMessage::Err {
+                    error: e.to_string(),
+                };
+            }
+            let mut guard = state.lock().await;
+            guard.store.snapshot = copy.snapshot;
+            guard.store.queue = copy.queue;
+            let _ = guard.store.save();
+            let snap = guard.store.snapshot.clone();
+            let _ = tx.send(snap.clone());
+            RpcMessage::Ok {
+                snapshot: Some(snap),
+                task: None,
+                message: Some(bound_name),
+            }
+        }
+        RpcRequest::GetConfig => {
+            let cfg = LocalConfig::load(cfg_dir).unwrap_or_default();
+            let guard = state.lock().await;
+            let payload = config_json_payload(&cfg, &guard.store.snapshot);
+            RpcMessage::Ok {
+                snapshot: Some(guard.store.snapshot.clone()),
+                task: None,
+                message: Some(payload),
+            }
+        }
+        RpcRequest::SetConfig {
+            poll_seconds,
+            day_start_hour,
+        } => {
+            if let Some(dsh) = day_start_hour {
+                if !(0..=23).contains(&dsh) {
+                    return RpcMessage::Err {
+                        error: format!("day_start_hour must be between 0 and 23 (got {dsh})"),
+                    };
+                }
+            }
+            let mut cfg = LocalConfig::load(cfg_dir).unwrap_or_default();
+            if let Some(ps) = poll_seconds {
+                cfg.poll_seconds = ps.max(5);
+            }
+            if let Some(dsh) = day_start_hour {
+                cfg.day_start_hour = dsh;
+            }
+            if let Err(e) = cfg.save(cfg_dir) {
+                return RpcMessage::Err {
+                    error: format!("Failed saving config: {e}"),
+                };
+            }
+            let mut guard = state.lock().await;
+            if let Some(dsh) = day_start_hour {
+                guard.store.snapshot.settings.day_start_hour = Some(dsh);
+                guard.store.snapshot.settings.updated_at = Some(Utc::now());
+                let _ = guard.store.save();
+            }
+            let snap = guard.store.snapshot.clone();
+            let _ = tx.send(snap.clone());
+            let payload = config_json_payload(&cfg, &snap);
+            RpcMessage::Ok {
+                snapshot: Some(snap),
+                task: None,
+                message: Some(payload),
             }
         }
         RpcRequest::Shutdown => {

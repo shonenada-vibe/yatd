@@ -32,9 +32,25 @@ impl Default for LocalConfig {
             token: None,
             ntn_path: None,
             root_page_id: None,
-            poll_seconds: 60,
+            poll_seconds: 20,
             day_start_hour: 4,
         }
+    }
+}
+
+impl LocalConfig {
+    pub fn masked_token(&self) -> Option<String> {
+        let tok = self.token.as_deref()?.trim();
+        if tok.is_empty() {
+            return None;
+        }
+        let chars: Vec<char> = tok.chars().collect();
+        if chars.len() <= 12 {
+            return Some("***".to_string());
+        }
+        let head: String = chars[..6].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        Some(format!("{head}...{tail}"))
     }
 }
 

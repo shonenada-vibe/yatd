@@ -1,6 +1,7 @@
 mod commands;
 mod herdr;
 mod ipc;
+mod skill;
 mod tui;
 
 use anyhow::{anyhow, Result};
@@ -8,12 +9,14 @@ use clap::{Parser, Subcommand};
 use yatd_core::{config_dir, data_dir, runtime_dir};
 
 use commands::{
-    cmd_add, cmd_auth, cmd_complete, cmd_ls, cmd_note, cmd_projects, cmd_reopen, cmd_slice,
-    cmd_start, cmd_status, cmd_sync, AddArgs, AuthCommand, LsArgs, NoteArgs, ProjectsCommand,
+    cmd_add, cmd_auth, cmd_carry_over, cmd_complete, cmd_config, cmd_edit, cmd_ls, cmd_note,
+    cmd_projects, cmd_reopen, cmd_rm, cmd_show, cmd_slice, cmd_start, cmd_status, cmd_sync,
+    AddArgs, AuthCommand, ConfigCommand, EditArgs, LsArgs, NoteArgs, ProjectsCommand, ShowArgs,
     SliceArgs, StatusArgs, SyncArgs, TaskIdArgs,
 };
 use herdr::{run_herdr_command, HerdrCommand};
 use ipc::{run_daemon, DaemonClient, RpcMessage, RpcRequest};
+use skill::{run_skill_command, SkillCommand};
 use tui::{run_tui, TuiArgs};
 
 #[derive(Parser, Debug)]
@@ -37,18 +40,35 @@ enum Command {
     Status(StatusArgs),
     /// Set or clear task notes
     Note(NoteArgs),
+    /// Show full details of a single task
+    #[command(visible_alias = "get")]
+    Show(ShowArgs),
+    /// Edit task fields (title, status, priority, horizon, due date, notes, parent)
+    Edit(EditArgs),
     /// Mark a task as Done
     Done(TaskIdArgs),
     /// Reopen a completed task
     Reopen(TaskIdArgs),
     /// Start a task (sets Status=Started and Started timestamp)
     Start(TaskIdArgs),
+    /// Carry over an overdue task to Today
+    #[command(visible_alias = "carry")]
+    CarryOver(TaskIdArgs),
+    /// Delete (trash) a task in Notion
+    #[command(visible_aliases = ["delete", "trash"])]
+    Rm(TaskIdArgs),
     /// Manage Notion projects and Global/Personal lists
     #[command(subcommand)]
     Projects(ProjectsCommand),
     /// Manage Notion credentials
     #[command(subcommand)]
     Auth(AuthCommand),
+    /// View or update local YATD configuration
+    #[command(subcommand)]
+    Config(ConfigCommand),
+    /// Print or install the YATD agent SKILL.md
+    #[command(subcommand)]
+    Skill(SkillCommand),
     /// Sync now with Notion
     Sync(SyncArgs),
     /// Herdr workspace/pane helpers (spawn many independent panels)
@@ -69,7 +89,7 @@ async fn main() -> Result<()> {
     let cmd = cli.command.unwrap_or_else(|| {
         Command::Tui(TuiArgs {
             project: None,
-            scope: ".".to_string(),
+            scope: "all".to_string(),
             horizon: herdr::HorizonArg::All,
             compact: false,
             needs_me: false,
@@ -84,11 +104,17 @@ async fn main() -> Result<()> {
         Command::Slice(args) => cmd_slice(args).await,
         Command::Status(args) => cmd_status(args).await,
         Command::Note(args) => cmd_note(args).await,
+        Command::Show(args) => cmd_show(args).await,
+        Command::Edit(args) => cmd_edit(args).await,
         Command::Done(args) => cmd_complete(args).await,
         Command::Reopen(args) => cmd_reopen(args).await,
         Command::Start(args) => cmd_start(args).await,
+        Command::CarryOver(args) => cmd_carry_over(args).await,
+        Command::Rm(args) => cmd_rm(args).await,
         Command::Projects(sub) => cmd_projects(sub).await,
         Command::Auth(sub) => cmd_auth(sub),
+        Command::Config(sub) => cmd_config(sub).await,
+        Command::Skill(sub) => run_skill_command(sub),
         Command::Sync(args) => cmd_sync(args).await,
         Command::Herdr(sub) => run_herdr_command(sub).await,
         Command::Daemon { stop, status } => {
@@ -390,6 +416,75 @@ mod tests {
             } => assert!(s.open.is_empty()),
             other => panic!("unexpected trash response: {other:?}"),
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn daemon_get_set_config_and_flush_rpc_work_over_duplex() {
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let base = std::env::temp_dir().join(format!("yt-cfg-{short_id}"));
+        let cfg_dir = base.join("cfg");
+        let dt_dir = base.join("dt");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&dt_dir).unwrap();
+
+        let hub = DaemonHub::new(cfg_dir.clone(), dt_dir, false).unwrap();
+        let (cli_client, cli_server) = tokio::io::duplex(4096);
+        let (rc, wc) = tokio::io::split(cli_server);
+        hub.spawn_client(rc, wc);
+
+        let (crc, mut cwc) = tokio::io::split(cli_client);
+        let mut lines = BufReader::new(crc).lines();
+
+        let set_req = format!(
+            "{}\n",
+            serde_json::to_string(&RpcRequest::SetConfig {
+                poll_seconds: Some(15),
+                day_start_hour: Some(5),
+            })
+            .unwrap()
+        );
+        cwc.write_all(set_req.as_bytes()).await.unwrap();
+        let set_resp: RpcMessage =
+            serde_json::from_str(&timeout(Duration::from_secs(2), lines.next_line()).await.unwrap().unwrap().unwrap())
+                .unwrap();
+        match set_resp {
+            RpcMessage::Ok {
+                snapshot: Some(s),
+                message: Some(msg),
+                ..
+            } => {
+                assert_eq!(s.settings.day_start_hour, Some(5));
+                let val: serde_json::Value = serde_json::from_str(&msg).unwrap();
+                assert_eq!(val["pollSeconds"], 15);
+                assert_eq!(val["dayStartHour"], 5);
+            }
+            other => panic!("unexpected set_config response: {other:?}"),
+        }
+
+        let get_req = format!("{}\n", serde_json::to_string(&RpcRequest::GetConfig).unwrap());
+        cwc.write_all(get_req.as_bytes()).await.unwrap();
+        let get_resp: RpcMessage =
+            serde_json::from_str(&timeout(Duration::from_secs(2), lines.next_line()).await.unwrap().unwrap().unwrap())
+                .unwrap();
+        match get_resp {
+            RpcMessage::Ok {
+                message: Some(msg), ..
+            } => {
+                let val: serde_json::Value = serde_json::from_str(&msg).unwrap();
+                assert_eq!(val["pollSeconds"], 15);
+                assert_eq!(val["dayStartHour"], 5);
+            }
+            other => panic!("unexpected get_config response: {other:?}"),
+        }
+
+        let flush_req = format!("{}\n", serde_json::to_string(&RpcRequest::Flush).unwrap());
+        cwc.write_all(flush_req.as_bytes()).await.unwrap();
+        let flush_resp: RpcMessage =
+            serde_json::from_str(&timeout(Duration::from_secs(2), lines.next_line()).await.unwrap().unwrap().unwrap())
+                .unwrap();
+        assert!(matches!(flush_resp, RpcMessage::Ok { snapshot: Some(_), .. }));
 
         let _ = std::fs::remove_dir_all(&base);
     }

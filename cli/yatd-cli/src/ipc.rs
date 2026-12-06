@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, Mutex};
 use yatd_core::{
-    resolve_auth, runtime_dir, LocalConfig, LocalStore, NotionHttp,
-    NotionTransport, NtnCli, Planner, ResolvedAuth, StoreSnapshot, SyncEngine, TaskChange,
-    TaskDate, TaskStatus, TodoTask,
+    resolve_auth, runtime_dir, ConnectionMode, Horizon, LocalConfig, LocalStore, NotionHttp,
+    NotionSource, NotionTransport, NtnCli, Planner, ProjectKind, QuickAdd, ResolvedAuth,
+    StoreSnapshot, SyncEngine, TaskChange, TaskDate, TaskStatus, TodoTask,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +23,13 @@ pub enum RpcRequest {
     Sync {
         #[serde(default)]
         force_full: bool,
+    },
+    QuickAdd {
+        text: String,
+        #[serde(default)]
+        default_project_id: Option<String>,
+        #[serde(default)]
+        default_horizon: Option<Horizon>,
     },
     CreateTask {
         task: TodoTask,
@@ -46,6 +53,19 @@ pub enum RpcRequest {
     },
     CarryOver {
         task_id: String,
+    },
+    TrashTask {
+        task_id: String,
+    },
+    AuthStatus,
+    SetToken {
+        token: String,
+    },
+    InitLists,
+    CreateProject {
+        name: String,
+        #[serde(default)]
+        kind: Option<ProjectKind>,
     },
     Shutdown,
 }
@@ -407,6 +427,55 @@ async fn dispatch_request(
                 message: None,
             }
         }
+        RpcRequest::QuickAdd {
+            text,
+            default_project_id,
+            default_horizon,
+        } => {
+            let created = {
+                let mut guard = state.lock().await;
+                let day_start = guard.store.snapshot.settings.day_start_hour.unwrap_or(4);
+                let today = Planner::new(day_start).today_date(Utc::now());
+                let Some(mut draft) =
+                    QuickAdd::parse(&text, today, &guard.store.snapshot.settings.projects)
+                else {
+                    return RpcMessage::Err {
+                        error: "Task title cannot be empty".into(),
+                    };
+                };
+                if let Some(Horizon::LongTerm) = default_horizon {
+                    if !text.contains("@") && !text.contains("^") && draft.horizon != Horizon::LongTerm {
+                        draft.horizon = Horizon::LongTerm;
+                        draft.date = None;
+                    }
+                }
+                if draft.project_id.is_none() {
+                    draft.project_id = default_project_id
+                        .filter(|id| !id.is_empty())
+                        .or_else(|| {
+                            guard
+                                .store
+                                .snapshot
+                                .settings
+                                .projects
+                                .iter()
+                                .find(|p| p.kind == ProjectKind::Global)
+                                .or_else(|| guard.store.snapshot.settings.projects.first())
+                                .map(|p| p.data_source_id.clone())
+                        });
+                }
+                let created = guard.store.enqueue_create(draft);
+                let _ = tx.send(guard.store.snapshot.clone());
+                created
+            };
+            trigger_background_flush(state, tx, cfg_dir);
+            let guard = state.lock().await;
+            RpcMessage::Ok {
+                snapshot: Some(guard.store.snapshot.clone()),
+                task: Some(created),
+                message: None,
+            }
+        }
         RpcRequest::CreateTask { task } => {
             let created = {
                 let mut guard = state.lock().await;
@@ -577,6 +646,186 @@ async fn dispatch_request(
             RpcMessage::Ok {
                 snapshot: Some(guard.store.snapshot.clone()),
                 task: updated,
+                message: None,
+            }
+        }
+        RpcRequest::TrashTask { task_id } => {
+            let removed = {
+                let mut guard = state.lock().await;
+                let Some(task) = guard.store.find_task_by_ref(&task_id) else {
+                    return RpcMessage::Err {
+                        error: format!("Task not found: {task_id}"),
+                    };
+                };
+                let removed = guard.store.enqueue_trash(&task.id);
+                let _ = tx.send(guard.store.snapshot.clone());
+                removed
+            };
+            trigger_background_flush(state, tx, cfg_dir);
+            let guard = state.lock().await;
+            RpcMessage::Ok {
+                snapshot: Some(guard.store.snapshot.clone()),
+                task: removed,
+                message: None,
+            }
+        }
+        RpcRequest::AuthStatus => {
+            let cfg = LocalConfig::load(cfg_dir).unwrap_or_default();
+            let status = match resolve_auth(&cfg) {
+                Some(ResolvedAuth::Token(_)) => "token",
+                Some(ResolvedAuth::NtnCli(_)) => "ntn",
+                None => "none",
+            };
+            let guard = state.lock().await;
+            RpcMessage::Ok {
+                snapshot: Some(guard.store.snapshot.clone()),
+                task: None,
+                message: Some(status.into()),
+            }
+        }
+        RpcRequest::SetToken { token } => {
+            let trimmed = token.trim().to_string();
+            if trimmed.is_empty() {
+                return RpcMessage::Err {
+                    error: "Integration token cannot be empty".into(),
+                };
+            }
+            let mut cfg = LocalConfig::load(cfg_dir).unwrap_or_default();
+            cfg.connection = ConnectionMode::Token;
+            cfg.token = Some(trimmed);
+            if let Err(e) = cfg.save(cfg_dir) {
+                return RpcMessage::Err {
+                    error: format!("Failed saving config: {e}"),
+                };
+            }
+            {
+                let mut guard = state.lock().await;
+                guard.auth_fingerprint = None;
+                guard.sync_engine = None;
+            }
+            if let Some(err) = perform_daemon_sync(state, tx, cfg_dir, false).await {
+                return RpcMessage::Err { error: err };
+            }
+            let guard = state.lock().await;
+            RpcMessage::Ok {
+                snapshot: Some(guard.store.snapshot.clone()),
+                task: None,
+                message: Some("token".into()),
+            }
+        }
+        RpcRequest::InitLists => {
+            let engine = {
+                let mut guard = state.lock().await;
+                ensure_sync_engine(&mut guard, cfg_dir)
+            };
+            let Some(engine) = engine else {
+                return RpcMessage::Err {
+                    error: "Notion credentials not configured.".into(),
+                };
+            };
+            let mut copy = {
+                let guard = state.lock().await;
+                LocalStore {
+                    data_dir: guard.dt_dir.clone(),
+                    snapshot: guard.store.snapshot.clone(),
+                    queue: guard.store.queue.clone(),
+                }
+            };
+            if let Err(e) = engine.ensure_initialized(&mut copy).await {
+                return RpcMessage::Err {
+                    error: e.to_string(),
+                };
+            }
+            if let Err(e) = engine.ensure_default_lists(&mut copy).await {
+                return RpcMessage::Err {
+                    error: e.to_string(),
+                };
+            }
+            if let Err(e) = engine.sync(&mut copy, false).await {
+                return RpcMessage::Err {
+                    error: e.to_string(),
+                };
+            }
+            let mut guard = state.lock().await;
+            guard.store.snapshot = copy.snapshot;
+            guard.store.queue = copy.queue;
+            let _ = guard.store.save();
+            let snap = guard.store.snapshot.clone();
+            let _ = tx.send(snap.clone());
+            RpcMessage::Ok {
+                snapshot: Some(snap),
+                task: None,
+                message: None,
+            }
+        }
+        RpcRequest::CreateProject { name, kind } => {
+            let trimmed = name.trim().to_string();
+            if trimmed.is_empty() {
+                return RpcMessage::Err {
+                    error: "Project name cannot be empty".into(),
+                };
+            }
+            let engine = {
+                let mut guard = state.lock().await;
+                ensure_sync_engine(&mut guard, cfg_dir)
+            };
+            let Some(engine) = engine else {
+                return RpcMessage::Err {
+                    error: "Notion credentials not configured.".into(),
+                };
+            };
+            let mut copy = {
+                let guard = state.lock().await;
+                LocalStore {
+                    data_dir: guard.dt_dir.clone(),
+                    snapshot: guard.store.snapshot.clone(),
+                    queue: guard.store.queue.clone(),
+                }
+            };
+            if let Err(e) = engine.ensure_initialized(&mut copy).await {
+                return RpcMessage::Err {
+                    error: e.to_string(),
+                };
+            }
+            let root = match engine.resolve_root_page_id(&mut copy).await {
+                Ok(id) => id,
+                Err(e) => {
+                    return RpcMessage::Err {
+                        error: e.to_string(),
+                    };
+                }
+            };
+            let proj = match NotionSource::create_project(
+                &trimmed,
+                kind.unwrap_or(ProjectKind::Project),
+                &root,
+                engine.transport.as_ref(),
+            )
+            .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    return RpcMessage::Err {
+                        error: e.to_string(),
+                    };
+                }
+            };
+            copy.snapshot.settings.projects.push(proj);
+            copy.snapshot.settings.updated_at = Some(Utc::now());
+            if let Err(e) = engine.sync(&mut copy, false).await {
+                return RpcMessage::Err {
+                    error: e.to_string(),
+                };
+            }
+            let mut guard = state.lock().await;
+            guard.store.snapshot = copy.snapshot;
+            guard.store.queue = copy.queue;
+            let _ = guard.store.save();
+            let snap = guard.store.snapshot.clone();
+            let _ = tx.send(snap.clone());
+            RpcMessage::Ok {
+                snapshot: Some(snap),
+                task: None,
                 message: None,
             }
         }

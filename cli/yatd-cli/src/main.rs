@@ -328,4 +328,69 @@ mod tests {
         let pid = crate::herdr::extract_pane_id(json, "pane").unwrap();
         assert_eq!(pid, "wC:p6");
     }
+
+    #[tokio::test]
+    async fn daemon_quick_add_and_trash_rpc_work_over_duplex() {
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let base = std::env::temp_dir().join(format!("yt-qa-{short_id}"));
+        let cfg_dir = base.join("cfg");
+        let dt_dir = base.join("dt");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&dt_dir).unwrap();
+
+        let hub = DaemonHub::new(cfg_dir, dt_dir, false).unwrap();
+        let (cli_client, cli_server) = tokio::io::duplex(4096);
+        let (rc, wc) = tokio::io::split(cli_server);
+        hub.spawn_client(rc, wc);
+
+        let (crc, mut cwc) = tokio::io::split(cli_client);
+        let mut lines = BufReader::new(crc).lines();
+
+        let qa_req = format!(
+            "{}\n",
+            serde_json::to_string(&RpcRequest::QuickAdd {
+                text: "Ship Electron GUI !h +lt".into(),
+                default_project_id: None,
+                default_horizon: None,
+            })
+            .unwrap()
+        );
+        cwc.write_all(qa_req.as_bytes()).await.unwrap();
+        let qa_resp: RpcMessage =
+            serde_json::from_str(&timeout(Duration::from_secs(2), lines.next_line()).await.unwrap().unwrap().unwrap())
+                .unwrap();
+        let created_id = match qa_resp {
+            RpcMessage::Ok {
+                task: Some(t),
+                snapshot: Some(s),
+                ..
+            } => {
+                assert_eq!(t.title, "Ship Electron GUI");
+                assert_eq!(t.horizon, yatd_core::Horizon::LongTerm);
+                assert_eq!(s.open.len(), 1);
+                t.id
+            }
+            other => panic!("unexpected quick_add response: {other:?}"),
+        };
+
+        let trash_req = format!(
+            "{}\n",
+            serde_json::to_string(&RpcRequest::TrashTask {
+                task_id: created_id,
+            })
+            .unwrap()
+        );
+        cwc.write_all(trash_req.as_bytes()).await.unwrap();
+        let trash_resp: RpcMessage =
+            serde_json::from_str(&timeout(Duration::from_secs(2), lines.next_line()).await.unwrap().unwrap().unwrap())
+                .unwrap();
+        match trash_resp {
+            RpcMessage::Ok {
+                snapshot: Some(s), ..
+            } => assert!(s.open.is_empty()),
+            other => panic!("unexpected trash response: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

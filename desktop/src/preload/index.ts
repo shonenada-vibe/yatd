@@ -1,0 +1,46 @@
+import { contextBridge, ipcRenderer } from "electron";
+
+import type {
+  DaemonConnectionState,
+  ProjectKind,
+  QuickAddPayload,
+  StoreSnapshot,
+  TaskChange,
+  YatdBridge,
+} from "../renderer/types";
+
+const api: YatdBridge = {
+  snapshot: () => ipcRenderer.invoke("yatd:snapshot"),
+  sync: (forceFull?: boolean) => ipcRenderer.invoke("yatd:sync", forceFull),
+  quickAdd: (payload: QuickAddPayload) => ipcRenderer.invoke("yatd:quickAdd", payload),
+  updateTask: (taskId: string, changes: TaskChange[]) =>
+    ipcRenderer.invoke("yatd:updateTask", taskId, changes),
+  completeTask: (taskId: string) => ipcRenderer.invoke("yatd:completeTask", taskId),
+  reopenTask: (taskId: string) => ipcRenderer.invoke("yatd:reopenTask", taskId),
+  startTask: (taskId: string) => ipcRenderer.invoke("yatd:startTask", taskId),
+  sliceTask: (parentId: string, title: string) => ipcRenderer.invoke("yatd:sliceTask", parentId, title),
+  carryOver: (taskId: string) => ipcRenderer.invoke("yatd:carryOver", taskId),
+  trashTask: (taskId: string) => ipcRenderer.invoke("yatd:trashTask", taskId),
+  authStatus: () => ipcRenderer.invoke("yatd:authStatus"),
+  setToken: (token: string) => ipcRenderer.invoke("yatd:setToken", token),
+  initLists: () => ipcRenderer.invoke("yatd:initLists"),
+  createProject: (name: string, kind?: ProjectKind) =>
+    ipcRenderer.invoke("yatd:createProject", name, kind),
+  openExternal: (url: string) => ipcRenderer.invoke("yatd:openExternal", url),
+  togglePanel: () => ipcRenderer.invoke("yatd:togglePanel"),
+  openBoard: () => ipcRenderer.invoke("yatd:openBoard"),
+  setPanelAlwaysOnTop: (on: boolean) => ipcRenderer.invoke("yatd:setPanelAlwaysOnTop", on),
+  getPlatform: () => ipcRenderer.invoke("yatd:getPlatform"),
+  onSnapshot: (cb: (snapshot: StoreSnapshot) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, snap: StoreSnapshot) => cb(snap);
+    ipcRenderer.on("yatd:snapshot", listener);
+    return () => ipcRenderer.removeListener("yatd:snapshot", listener);
+  },
+  onConnection: (cb: (state: DaemonConnectionState) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, state: DaemonConnectionState) => cb(state);
+    ipcRenderer.on("yatd:connection", listener);
+    return () => ipcRenderer.removeListener("yatd:connection", listener);
+  },
+};
+
+contextBridge.exposeInMainWorld("yatd", api);

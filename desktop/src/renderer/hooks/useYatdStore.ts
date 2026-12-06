@@ -1,0 +1,214 @@
+import { useCallback, useEffect, useState } from "react";
+
+import type {
+  AuthMode,
+  DaemonConnectionState,
+  ProjectKind,
+  QuickAddPayload,
+  StoreSnapshot,
+  TaskChange,
+} from "../types";
+
+export function useYatdStore() {
+  const [snapshot, setSnapshot] = useState<StoreSnapshot | null>(null);
+  const [connection, setConnection] = useState<DaemonConnectionState>({
+    connected: false,
+    error: null,
+  });
+  const [authMode, setAuthMode] = useState<AuthMode>("none");
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [platform, setPlatform] = useState<NodeJS.Platform>("darwin");
+
+  useEffect(() => {
+    let active = true;
+
+    const unsubSnap = window.yatd.onSnapshot((snap) => {
+      if (active) {
+        setSnapshot(snap);
+        setConnection({ connected: true, error: null });
+      }
+    });
+
+    const unsubConn = window.yatd.onConnection((state) => {
+      if (active) {
+        setConnection(state);
+      }
+    });
+
+    void window.yatd.getPlatform().then((p) => {
+      if (active) setPlatform(p);
+    });
+
+    void window.yatd
+      .authStatus()
+      .then((res) => {
+        if (!active) return;
+        setAuthMode(res.mode);
+        setSnapshot(res.snapshot);
+        setConnection({ connected: true, error: null });
+      })
+      .catch((err) => {
+        if (!active) return;
+        setConnection({
+          connected: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+
+    return () => {
+      active = false;
+      unsubSnap();
+      unsubConn();
+    };
+  }, []);
+
+  const runAction = useCallback(async <T,>(fn: () => Promise<T>): Promise<T | undefined> => {
+    setActionError(null);
+    try {
+      return await fn();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+      return undefined;
+    }
+  }, []);
+
+  const sync = useCallback(
+    async (forceFull = false) => {
+      setIsSyncing(true);
+      try {
+        const snap = await runAction(() => window.yatd.sync(forceFull));
+        if (snap) setSnapshot(snap);
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [runAction],
+  );
+
+  const quickAdd = useCallback(
+    async (payload: QuickAddPayload) => {
+      const res = await runAction(() => window.yatd.quickAdd(payload));
+      if (res?.snapshot) setSnapshot(res.snapshot);
+      return res;
+    },
+    [runAction],
+  );
+
+  const completeTask = useCallback(
+    async (taskId: string) => {
+      const snap = await runAction(() => window.yatd.completeTask(taskId));
+      if (snap) setSnapshot(snap);
+    },
+    [runAction],
+  );
+
+  const reopenTask = useCallback(
+    async (taskId: string) => {
+      const snap = await runAction(() => window.yatd.reopenTask(taskId));
+      if (snap) setSnapshot(snap);
+    },
+    [runAction],
+  );
+
+  const startTask = useCallback(
+    async (taskId: string) => {
+      const snap = await runAction(() => window.yatd.startTask(taskId));
+      if (snap) setSnapshot(snap);
+    },
+    [runAction],
+  );
+
+  const updateTask = useCallback(
+    async (taskId: string, changes: TaskChange[]) => {
+      const snap = await runAction(() => window.yatd.updateTask(taskId, changes));
+      if (snap) setSnapshot(snap);
+    },
+    [runAction],
+  );
+
+  const sliceTask = useCallback(
+    async (parentId: string, title: string) => {
+      const snap = await runAction(() => window.yatd.sliceTask(parentId, title));
+      if (snap) setSnapshot(snap);
+    },
+    [runAction],
+  );
+
+  const carryOver = useCallback(
+    async (taskId: string) => {
+      const snap = await runAction(() => window.yatd.carryOver(taskId));
+      if (snap) setSnapshot(snap);
+    },
+    [runAction],
+  );
+
+  const trashTask = useCallback(
+    async (taskId: string) => {
+      const snap = await runAction(() => window.yatd.trashTask(taskId));
+      if (snap) setSnapshot(snap);
+    },
+    [runAction],
+  );
+
+  const setToken = useCallback(
+    async (token: string) => {
+      setIsSyncing(true);
+      try {
+        const snap = await runAction(() => window.yatd.setToken(token));
+        if (snap) {
+          setSnapshot(snap);
+          setAuthMode("token");
+        }
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [runAction],
+  );
+
+  const initLists = useCallback(async () => {
+    setIsSyncing(true);
+    try {
+      const snap = await runAction(() => window.yatd.initLists());
+      if (snap) setSnapshot(snap);
+    } finally {
+      setIsSyncing(false);
+    }
+  }, [runAction]);
+
+  const createProject = useCallback(
+    async (name: string, kind?: ProjectKind) => {
+      setIsSyncing(true);
+      try {
+        const snap = await runAction(() => window.yatd.createProject(name, kind));
+        if (snap) setSnapshot(snap);
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [runAction],
+  );
+
+  return {
+    snapshot,
+    connection,
+    authMode,
+    isSyncing,
+    actionError,
+    clearError: () => setActionError(null),
+    platform,
+    sync,
+    quickAdd,
+    completeTask,
+    reopenTask,
+    startTask,
+    updateTask,
+    sliceTask,
+    carryOver,
+    trashTask,
+    setToken,
+    initLists,
+    createProject,
+  };
+}

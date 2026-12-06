@@ -149,6 +149,7 @@ Someday idea ~
 - `YATDCore/`: Swift package with the models, Notion JSON coding, `Planner` (ranking/recurrence/rollover), `QuickAdd` and `NtnCLISource`. All UI-free and unit-tested.
 - `YATD/`: the SwiftUI/AppKit app (`TaskStore`, floating panel, menu bar, settings).
 - `cli/`: Rust workspace (`yatd-core` + `yatd-cli`) providing the `yatd` CLI, local sync daemon, and multi-pane Herdr TUI.
+- `desktop/`: Electron + React + TypeScript GUI for macOS and Windows connected to `yatd daemon`.
 - `herdr-plugin.toml`: Herdr plugin manifest.
 
 Data access goes through the `TaskSource` protocol, so a direct REST/OAuth source can replace `ntn` later. The app is unsandboxed because it runs `ntn` as a subprocess.
@@ -237,3 +238,18 @@ yatd add -P "Buy coffee beans"                  # Personal minor task (#p)
 yatd slice <ID> "Write token tests"             # 1-day child slice linked to a Long-term task
 yatd status <ID> blocked --note "Waiting on API key"
 ```
+
+## Electron Desktop App (macOS & Windows)
+
+`desktop/` provides a unified macOS + Windows GUI (Full Board + Always-on-Top Floating Mini Panel + System Tray) wired directly to `yatd daemon` so desktop windows and Herdr TUI panes stay in sync live:
+
+```sh
+npm install --prefix desktop   # first time
+just desktop-dev               # launch Vite + Electron dev window
+just desktop-build             # typecheck + bundle main/preload/renderer
+just desktop-test              # run Vitest unit tests
+just desktop-package-mac       # build macOS .dmg / .zip in desktop/release/
+just desktop-package-win       # build Windows NSIS / portable in desktop/release/
+```
+
+Shortcuts: **⌥⌘Y / Ctrl+Alt+Y** toggles the floating mini panel, **⌥⌘B / Ctrl+Alt+B** focuses the main board.

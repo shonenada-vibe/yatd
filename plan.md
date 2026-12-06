@@ -31,6 +31,8 @@ Evolve **YATD** into a cross-machine task manager (**macOS**, **Windows**, and *
 
 ## 2. System Architecture
 
+> **Note (Desktop GUI Update):** `desktop/` implements the unified **macOS + Windows GUI in Electron** (Full Board + Floating Mini Panel + System Tray) connected over IPC to the local `yatd daemon`, replacing the separate macOS-only / Tauri v2 desktop split below while keeping `YATDCore` available for iPhone (`YATDiOS`).
+
 ```text
                     ┌──────────────────────────────────────────┐
                     │         Notion (Single Source)           │

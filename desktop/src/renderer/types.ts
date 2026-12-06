@@ -1,0 +1,122 @@
+export type Priority = "High" | "Medium" | "Low";
+export type Repeat = "Daily" | "Weekdays";
+export type Horizon = "Daily" | "Long-term";
+export type TaskStatus = "Open" | "Ready" | "Started" | "Blocked" | "Review" | "Done";
+export type ProjectKind = "project" | "global" | "personal";
+
+export interface TaskDate {
+  start: string;
+  end?: string | null;
+  hasTime: boolean;
+}
+
+export interface TodoTask {
+  id: string;
+  title: string;
+  done: boolean;
+  date?: TaskDate | null;
+  priority?: Priority | null;
+  repeat?: Repeat | null;
+  order?: number | null;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  plannedStart?: string | null;
+  createdTime: string;
+  lastEditedTime?: string | null;
+  url?: string | null;
+  projectId?: string | null;
+  horizon: Horizon;
+  status: TaskStatus;
+  parentId?: string | null;
+  notes?: string | null;
+  shortId?: string | null;
+}
+
+export interface Project {
+  dataSourceID: string;
+  name: string;
+  pageURL?: string | null;
+  kind?: ProjectKind;
+  shortKey?: string | null;
+  gitRemotes?: string[];
+  alwaysSurfaceReminders?: boolean;
+  color?: string | null;
+}
+
+export interface ScheduleRule {
+  id: string;
+  weekdays: number[];
+  startMinute: number;
+  endMinute: number;
+  projectIDs: string[];
+}
+
+export interface SharedSettings {
+  version: number;
+  projects: Project[];
+  rules: ScheduleRule[];
+  dayStartHour?: number | null;
+  updatedAt?: string | null;
+}
+
+export interface StoreSnapshot {
+  settings: SharedSettings;
+  open: TodoTask[];
+  doneToday: TodoTask[];
+  lastSync?: string | null;
+  lastFullReconcile?: string | null;
+  rootPageId?: string | null;
+  settingsBlockId?: string | null;
+  lastError?: string | null;
+  pendingCount: number;
+}
+
+export type TaskChange =
+  | { type: "done"; value: boolean }
+  | { type: "date"; value: TaskDate | null }
+  | { type: "startedAt"; value: string | null }
+  | { type: "finishedAt"; value: string | null }
+  | { type: "plannedStart"; value: string | null }
+  | { type: "horizon"; value: Horizon }
+  | { type: "status"; value: TaskStatus }
+  | { type: "parentId"; value: string | null }
+  | { type: "notes"; value: string | null }
+  | { type: "title"; value: string }
+  | { type: "priority"; value: Priority | null };
+
+export type AuthMode = "token" | "ntn" | "none";
+
+export interface DaemonConnectionState {
+  connected: boolean;
+  error?: string | null;
+}
+
+export interface QuickAddPayload {
+  text: string;
+  defaultProjectId?: string | null;
+  defaultHorizon?: Horizon | null;
+}
+
+export interface YatdBridge {
+  snapshot: () => Promise<StoreSnapshot>;
+  sync: (forceFull?: boolean) => Promise<StoreSnapshot>;
+  quickAdd: (payload: QuickAddPayload) => Promise<{ snapshot: StoreSnapshot; task?: TodoTask }>;
+  updateTask: (taskId: string, changes: TaskChange[]) => Promise<StoreSnapshot>;
+  completeTask: (taskId: string) => Promise<StoreSnapshot>;
+  reopenTask: (taskId: string) => Promise<StoreSnapshot>;
+  startTask: (taskId: string) => Promise<StoreSnapshot>;
+  sliceTask: (parentId: string, title: string) => Promise<StoreSnapshot>;
+  carryOver: (taskId: string) => Promise<StoreSnapshot>;
+  trashTask: (taskId: string) => Promise<StoreSnapshot>;
+  authStatus: () => Promise<{ mode: AuthMode; snapshot: StoreSnapshot }>;
+  setToken: (token: string) => Promise<StoreSnapshot>;
+  initLists: () => Promise<StoreSnapshot>;
+  createProject: (name: string, kind?: ProjectKind) => Promise<StoreSnapshot>;
+  openExternal: (url: string) => Promise<void>;
+  togglePanel: () => Promise<void>;
+  openBoard: () => Promise<void>;
+  setPanelAlwaysOnTop: (on: boolean) => Promise<void>;
+  getPlatform: () => Promise<NodeJS.Platform>;
+  onSnapshot: (cb: (snapshot: StoreSnapshot) => void) => () => void;
+  onConnection: (cb: (state: DaemonConnectionState) => void) => () => void;
+}

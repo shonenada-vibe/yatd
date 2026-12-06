@@ -128,3 +128,25 @@ cli-install:
 # Link this repository as a local Herdr plugin.
 herdr-link: cli-build
     herdr plugin link .
+
+# --- Electron Desktop App (macOS & Windows) ---
+
+# Run Electron desktop app in dev mode (builds daemon first).
+desktop-dev: cli-build
+    npm --prefix desktop run dev:electron
+
+# Build and typecheck the Electron desktop app.
+desktop-build:
+    npm --prefix desktop run build
+
+# Run Electron desktop unit tests.
+desktop-test:
+    npm --prefix desktop test
+
+# Package macOS .dmg/.zip installer.
+desktop-package-mac: cli-build
+    npm --prefix desktop run package:mac
+
+# Package Windows .exe/.nsis installer.
+desktop-package-win:
+    npm --prefix desktop run package:win

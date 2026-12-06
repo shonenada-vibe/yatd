@@ -200,6 +200,32 @@ impl LocalStore {
         Some(updated)
     }
 
+    pub fn enqueue_trash(&mut self, task_id: &str) -> Option<TodoTask> {
+        let removed = self
+            .snapshot
+            .open
+            .iter()
+            .chain(self.snapshot.done_today.iter())
+            .find(|t| t.id == task_id)?
+            .clone();
+
+        self.snapshot.open.retain(|t| t.id != task_id);
+        self.snapshot.done_today.retain(|t| t.id != task_id);
+
+        if task_id.starts_with("local-") {
+            self.queue.retain(|q| !matches!(q, QueuedMutation::Create { local_id, .. } if local_id == task_id));
+        } else {
+            self.queue.push(QueuedMutation::Trash {
+                op_id: Uuid::new_v4().to_string(),
+                task_id: task_id.to_string(),
+                project_id: removed.project_id.clone().unwrap_or_default(),
+            });
+        }
+        self.snapshot.pending_count = self.queue.len();
+        let _ = self.save();
+        Some(removed)
+    }
+
     pub fn find_task_by_ref(&self, reference: &str) -> Option<TodoTask> {
         let needle = reference.trim();
         let lower = needle.to_ascii_lowercase();

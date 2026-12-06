@@ -1,0 +1,254 @@
+import type { Priority, TaskStatus, TodoTask } from "../types";
+
+export enum Bucket {
+  NeedsAttention = 0,
+  InProgress = 1,
+  Now = 2,
+  Overdue = 3,
+  Today = 4,
+  Later = 5,
+  Someday = 6,
+}
+
+const LEAD_TIME_MS = 60 * 60 * 1000;
+
+export function displayTaskId(task: TodoTask): string {
+  if (task.shortId && task.shortId.length > 0) {
+    return task.shortId;
+  }
+  const hex = task.id.replace(/[^0-9a-fA-F]/g, "").slice(0, 6);
+  return hex.length > 0 ? hex : "draft";
+}
+
+export function priorityRank(p?: Priority | null): number {
+  switch (p) {
+    case "High":
+      return 0;
+    case "Medium":
+      return 1;
+    case "Low":
+      return 3;
+    default:
+      return 2;
+  }
+}
+
+export function statusCycleNext(s: TaskStatus): TaskStatus {
+  switch (s) {
+    case "Open":
+      return "Ready";
+    case "Ready":
+      return "Started";
+    case "Started":
+      return "Blocked";
+    case "Blocked":
+      return "Review";
+    case "Review":
+      return "Done";
+    case "Done":
+      return "Open";
+  }
+}
+
+export function needsAttention(status: TaskStatus): boolean {
+  return status === "Blocked" || status === "Review";
+}
+
+function localMidnight(d: Date): Date {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0);
+}
+
+export function parseTaskDateStart(raw: string, hasTime: boolean): Date {
+  if (!hasTime && raw.length === 10) {
+    const [y, m, d] = raw.split("-").map(Number);
+    if (y && m && d) {
+      return new Date(y, m - 1, d, 0, 0, 0, 0);
+    }
+  }
+  return new Date(raw);
+}
+
+export function logicalDayStart(now: Date, dayStartHour = 4): Date {
+  const shifted = new Date(now.getTime() - dayStartHour * 60 * 60 * 1000);
+  return localMidnight(shifted);
+}
+
+export function logicalDayEnd(now: Date, dayStartHour = 4): Date {
+  const start = logicalDayStart(now, dayStartHour);
+  return new Date(start.getFullYear(), start.getMonth(), start.getDate() + 1, 0, 0, 0, 0);
+}
+
+export function scheduledStart(task: TodoTask, now: Date, dayStartHour = 4): Date | null {
+  if (task.date?.hasTime) {
+    return parseTaskDateStart(task.date.start, true);
+  }
+  if (!task.plannedStart) return null;
+  const planned = new Date(task.plannedStart);
+  const start = logicalDayStart(now, dayStartHour);
+  const end = logicalDayEnd(now, dayStartHour);
+  return planned >= start && planned < end ? planned : null;
+}
+
+export function taskBucket(task: TodoTask, now: Date, dayStartHour = 4): Bucket | null {
+  if (task.done || task.status === "Done") return null;
+  if (needsAttention(task.status)) return Bucket.NeedsAttention;
+  const startedAt = task.startedAt ? new Date(task.startedAt) : null;
+  if ((task.repeat == null && startedAt && startedAt <= now) || task.status === "Started") {
+    return Bucket.InProgress;
+  }
+
+  const start = logicalDayStart(now, dayStartHour);
+  const end = logicalDayEnd(now, dayStartHour);
+
+  if (task.date?.hasTime) {
+    const dStart = parseTaskDateStart(task.date.start, true);
+    if (dStart >= end) return null;
+    if (dStart < start) return Bucket.Overdue;
+    return dStart.getTime() - now.getTime() <= LEAD_TIME_MS ? Bucket.Now : Bucket.Later;
+  }
+
+  const dayRef = task.date
+    ? parseTaskDateStart(task.date.start, task.date.hasTime)
+    : task.plannedStart
+      ? new Date(task.plannedStart)
+      : null;
+
+  if (!dayRef) return Bucket.Someday;
+  const dayMid = localMidnight(dayRef);
+  if (dayMid >= end) return null;
+  if (dayMid < start) return Bucket.Overdue;
+
+  const planned = scheduledStart(task, now, dayStartHour);
+  if (planned) {
+    return planned.getTime() - now.getTime() <= LEAD_TIME_MS ? Bucket.Now : Bucket.Later;
+  }
+  return Bucket.Today;
+}
+
+export function rankDailyTasks(tasks: TodoTask[], now = new Date(), dayStartHour = 4): TodoTask[] {
+  const withBucket = tasks
+    .filter((t) => t.horizon === "Daily")
+    .map((t) => ({ task: t, bucket: taskBucket(t, now, dayStartHour) }))
+    .filter((item): item is { task: TodoTask; bucket: Bucket } => item.bucket !== null);
+
+  withBucket.sort((a, b) => {
+    if (a.bucket !== b.bucket) return a.bucket - b.bucket;
+    if (a.bucket === Bucket.InProgress) {
+      const sa = new Date(a.task.startedAt ?? a.task.createdTime).getTime();
+      const sb = new Date(b.task.startedAt ?? b.task.createdTime).getTime();
+      return sa - sb;
+    }
+    if (a.bucket === Bucket.Now || a.bucket === Bucket.Later) {
+      const sa = scheduledStart(a.task, now, dayStartHour)?.getTime();
+      const sb = scheduledStart(b.task, now, dayStartHour)?.getTime();
+      if (sa != null && sb != null && sa !== sb) return sa - sb;
+    }
+    const pa = priorityRank(a.task.priority);
+    const pb = priorityRank(b.task.priority);
+    if (pa !== pb) return pa - pb;
+    const oa = a.task.order ?? Number.MAX_VALUE;
+    const ob = b.task.order ?? Number.MAX_VALUE;
+    if (oa !== ob) return oa - ob;
+    return new Date(a.task.createdTime).getTime() - new Date(b.task.createdTime).getTime();
+  });
+
+  return withBucket.map((item) => item.task);
+}
+
+function longTermStatusRank(status: TaskStatus): number {
+  switch (status) {
+    case "Started":
+      return 0;
+    case "Blocked":
+      return 1;
+    case "Review":
+      return 2;
+    case "Ready":
+      return 3;
+    case "Open":
+      return 4;
+    case "Done":
+      return 5;
+  }
+}
+
+export function rankLongTermTasks(tasks: TodoTask[]): TodoTask[] {
+  return tasks
+    .filter((t) => !t.done && t.status !== "Done" && t.horizon === "Long-term")
+    .slice()
+    .sort((a, b) => {
+      const sa = longTermStatusRank(a.status);
+      const sb = longTermStatusRank(b.status);
+      if (sa !== sb) return sa - sb;
+
+      const da = a.date ? parseTaskDateStart(a.date.start, a.date.hasTime).getTime() : null;
+      const db = b.date ? parseTaskDateStart(b.date.start, b.date.hasTime).getTime() : null;
+      if (da != null && db != null && da !== db) return da - db;
+      if (da != null && db == null) return -1;
+      if (da == null && db != null) return 1;
+
+      const pa = priorityRank(a.priority);
+      const pb = priorityRank(b.priority);
+      if (pa !== pb) return pa - pb;
+
+      const oa = a.order ?? Number.MAX_VALUE;
+      const ob = b.order ?? Number.MAX_VALUE;
+      if (oa !== ob) return oa - ob;
+      return new Date(a.createdTime).getTime() - new Date(b.createdTime).getTime();
+    });
+}
+
+export function computeChildProgress(tasks: TodoTask[]): Map<string, { done: number; total: number }> {
+  const map = new Map<string, { done: number; total: number }>();
+  for (const task of tasks) {
+    if (!task.parentId) continue;
+    const entry = map.get(task.parentId) ?? { done: 0, total: 0 };
+    entry.total += 1;
+    if (task.done || task.status === "Done") {
+      entry.done += 1;
+    }
+    map.set(task.parentId, entry);
+  }
+  return map;
+}
+
+export function getOverdueDailyTasks(tasks: TodoTask[], now = new Date(), dayStartHour = 4): TodoTask[] {
+  return tasks.filter(
+    (t) =>
+      t.horizon === "Daily" &&
+      t.repeat == null &&
+      taskBucket(t, now, dayStartHour) === Bucket.Overdue,
+  );
+}
+
+export function getTimelineTasks(tasks: TodoTask[], now = new Date(), dayStartHour = 4): TodoTask[] {
+  const start = logicalDayStart(now, dayStartHour);
+  const end = logicalDayEnd(now, dayStartHour);
+  return tasks
+    .map((t) => ({ task: t, at: scheduledStart(t, now, dayStartHour) }))
+    .filter((item): item is { task: TodoTask; at: Date } => item.at !== null && item.at >= start && item.at < end)
+    .sort((a, b) => a.at.getTime() - b.at.getTime())
+    .map((item) => item.task);
+}
+
+export function formatShortTime(iso: string): string {
+  const d = new Date(iso);
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+export function formatDateInputValue(task: TodoTask): string {
+  if (!task.date) return "";
+  const d = parseTaskDateStart(task.date.start, task.date.hasTime);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+export function formatTimeInputValue(iso?: string | null): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  const h = String(d.getHours()).padStart(2, "0");
+  const m = String(d.getMinutes()).padStart(2, "0");
+  return `${h}:${m}`;
+}

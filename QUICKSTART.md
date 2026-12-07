@@ -119,6 +119,8 @@ Installed skill targets:
 - `~/.claude/skills/yatd/SKILL.md` (Claude Code)
 - `~/.codex/skills/yatd/SKILL.md` (Codex)
 - `~/.gemini/antigravity/skills/yatd/SKILL.md` (Antigravity)
+- `~/.gemini/antigravity-cli/skills/yatd/SKILL.md` (Antigravity CLI)
+- `~/.gemini/antigravity-ide/skills/yatd/SKILL.md` (Antigravity IDE, if present)
 
 > **Note:** Whenever you edit `skills/yatd/SKILL.md` in this repo, rebuild/reinstall `yatd` (`cargo install --path cli/yatd-cli --force`) and re-run `yatd skill install --target all --force` so the embedded copy is refreshed.
 

@@ -12,6 +12,8 @@ pub enum SkillTarget {
     Claude,
     Codex,
     Antigravity,
+    AntigravityCli,
+    AntigravityIde,
     All,
 }
 
@@ -103,7 +105,7 @@ pub fn run_skill_command(cmd: SkillCommand) -> Result<()> {
                     SkillStatus::Outdated => "outdated/modified",
                     SkillStatus::Missing => "missing",
                 };
-                println!("{label:<12} {tag:<18} {}", path.display());
+                println!("{label:<16} {tag:<18} {}", path.display());
             }
             Ok(())
         }
@@ -116,6 +118,8 @@ pub fn all_preset_paths(home: &Path) -> Vec<(&'static str, PathBuf)> {
         ("claude", home.join(".claude/skills/yatd/SKILL.md")),
         ("codex", home.join(".codex/skills/yatd/SKILL.md")),
         ("antigravity", home.join(".gemini/antigravity/skills/yatd/SKILL.md")),
+        ("antigravity-cli", home.join(".gemini/antigravity-cli/skills/yatd/SKILL.md")),
+        ("antigravity-ide", home.join(".gemini/antigravity-ide/skills/yatd/SKILL.md")),
     ]
 }
 
@@ -127,6 +131,12 @@ pub fn resolve_target_paths(home: &Path, target: SkillTarget) -> Vec<(&'static s
         SkillTarget::Antigravity => {
             vec![("antigravity", home.join(".gemini/antigravity/skills/yatd/SKILL.md"))]
         }
+        SkillTarget::AntigravityCli => {
+            vec![("antigravity-cli", home.join(".gemini/antigravity-cli/skills/yatd/SKILL.md"))]
+        }
+        SkillTarget::AntigravityIde => {
+            vec![("antigravity-ide", home.join(".gemini/antigravity-ide/skills/yatd/SKILL.md"))]
+        }
         SkillTarget::All => {
             let mut out = vec![
                 ("agents", home.join(".agents/skills/yatd/SKILL.md")),
@@ -137,6 +147,18 @@ pub fn resolve_target_paths(home: &Path, target: SkillTarget) -> Vec<(&'static s
             }
             if home.join(".gemini/antigravity").exists() {
                 out.push(("antigravity", home.join(".gemini/antigravity/skills/yatd/SKILL.md")));
+            }
+            if home.join(".gemini/antigravity-cli").exists() {
+                out.push((
+                    "antigravity-cli",
+                    home.join(".gemini/antigravity-cli/skills/yatd/SKILL.md"),
+                ));
+            }
+            if home.join(".gemini/antigravity-ide").exists() {
+                out.push((
+                    "antigravity-ide",
+                    home.join(".gemini/antigravity-ide/skills/yatd/SKILL.md"),
+                ));
             }
             out
         }
@@ -230,6 +252,8 @@ mod tests {
     fn resolve_target_all_includes_existing_optional_agent_dirs() {
         let home = std::env::temp_dir().join(format!("yatd-skill-home-{}", Uuid::new_v4()));
         fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        fs::create_dir_all(home.join(".gemini/antigravity-ide")).unwrap();
 
         let targets = resolve_target_paths(&home, SkillTarget::All);
         let labels: Vec<&str> = targets.iter().map(|(l, _)| *l).collect();
@@ -237,7 +261,41 @@ mod tests {
         assert!(labels.contains(&"claude"));
         assert!(labels.contains(&"codex"));
         assert!(!labels.contains(&"antigravity"));
+        assert!(labels.contains(&"antigravity-cli"));
+        assert!(labels.contains(&"antigravity-ide"));
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn resolve_antigravity_cli_and_ide_targets_directly() {
+        let home = PathBuf::from("/tmp/yatd-skill-home-direct");
+        assert_eq!(
+            resolve_target_paths(&home, SkillTarget::AntigravityCli),
+            vec![(
+                "antigravity-cli",
+                home.join(".gemini/antigravity-cli/skills/yatd/SKILL.md")
+            )]
+        );
+        assert_eq!(
+            resolve_target_paths(&home, SkillTarget::AntigravityIde),
+            vec![(
+                "antigravity-ide",
+                home.join(".gemini/antigravity-ide/skills/yatd/SKILL.md")
+            )]
+        );
+
+        let all_labels: Vec<&str> = all_preset_paths(&home).into_iter().map(|(l, _)| l).collect();
+        assert_eq!(
+            all_labels,
+            vec![
+                "agents",
+                "claude",
+                "codex",
+                "antigravity",
+                "antigravity-cli",
+                "antigravity-ide",
+            ]
+        );
     }
 }

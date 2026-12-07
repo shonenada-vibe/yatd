@@ -251,7 +251,7 @@ Install only the standalone `yatd` CLI + background daemon on headless Linux/mac
 ```sh
 ./scripts/install-cli.sh --token ntn_... --with-skill
 # Or customize skill target / install prefix:
-yatd skill install --target all                 # installs to ~/.agents/skills & ~/.claude/skills (plus codex/antigravity if present)
+yatd skill install --target all                 # installs to ~/.agents/skills & ~/.claude/skills (plus codex/antigravity/antigravity-cli/antigravity-ide if present)
 yatd skill status                               # inspect installed SKILL.md status
 yatd config show                                # verify auth mode (masked token) and poll interval
 yatd config set --poll-seconds 15               # adjust daemon background Notion poll interval (min 5s)

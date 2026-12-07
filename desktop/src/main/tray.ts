@@ -1,25 +1,8 @@
-import { Menu, Tray, nativeImage } from "electron";
+import { Menu, Tray } from "electron";
 import type { MenuItemConstructorOptions } from "electron";
 
 import type { StoreSnapshot, TodoTask } from "../renderer/types";
-
-// 18x18 monochrome SVG rendered inline as data URL so Tray works cleanly with zero external assets.
-const TRAY_SVG = `
-<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18" fill="none">
-  <rect x="2.2" y="3" width="13.6" height="3.1" rx="1.55" fill="#000000"/>
-  <rect x="2.2" y="7.45" width="10.4" height="3.1" rx="1.55" fill="#000000" fill-opacity="0.78"/>
-  <rect x="2.2" y="11.9" width="7.6" height="3.1" rx="1.55" fill="#000000" fill-opacity="0.56"/>
-</svg>
-`.trim();
-
-function buildTrayIcon() {
-  const dataUrl = `data:image/svg+xml;base64,${Buffer.from(TRAY_SVG, "utf8").toString("base64")}`;
-  const img = nativeImage.createFromDataURL(dataUrl);
-  if (process.platform === "darwin") {
-    img.setTemplateImage(true);
-  }
-  return img;
-}
+import { loadTrayIcon } from "./icons";
 
 export interface TrayHandlers {
   onOpenBoard: () => void;
@@ -33,9 +16,9 @@ export class YatdTray {
   private readonly tray: Tray;
   private readonly handlers: TrayHandlers;
 
-  constructor(handlers: TrayHandlers) {
+  constructor(handlers: TrayHandlers, appRoot: string) {
     this.handlers = handlers;
-    this.tray = new Tray(buildTrayIcon());
+    this.tray = new Tray(loadTrayIcon(appRoot));
     this.tray.setToolTip("YATD — Tasks synced via Notion");
     this.tray.on("click", () => {
       this.handlers.onTogglePanel();

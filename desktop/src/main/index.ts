@@ -10,17 +10,21 @@ import type {
   TaskChange,
 } from "../renderer/types";
 import { YatdDaemonClient } from "./daemon";
+import { loadAppIcon } from "./icons";
 import { YatdTray } from "./tray";
 import { createMainWindow, createPanelWindow } from "./windows";
+
+const appRoot = path.resolve(__dirname, "..");
 
 let isQuitting = false;
 let mainWindow: BrowserWindow | null = null;
 let panelWindow: BrowserWindow | null = null;
 let tray: YatdTray | null = null;
+let appIcon: Electron.NativeImage | undefined;
 let latestSnapshot: StoreSnapshot | null = null;
 let latestConnection: DaemonConnectionState = { connected: false, error: null };
 
-const daemon = new YatdDaemonClient(path.resolve(__dirname, ".."));
+const daemon = new YatdDaemonClient(appRoot);
 
 function broadcastSnapshot(snapshot: StoreSnapshot): void {
   latestSnapshot = snapshot;
@@ -43,7 +47,7 @@ function broadcastConnection(state: DaemonConnectionState): void {
 
 function ensureMainWindow(): BrowserWindow {
   if (!mainWindow || mainWindow.isDestroyed()) {
-    mainWindow = createMainWindow(() => isQuitting);
+    mainWindow = createMainWindow(() => isQuitting, appIcon);
   }
   return mainWindow;
 }
@@ -251,6 +255,8 @@ function registerIpcHandlers(): void {
   ipcMain.handle("yatd:connectionState", () => latestConnection);
 }
 
+app.setName("YATD");
+
 const singleInstance = app.requestSingleInstanceLock();
 if (!singleInstance) {
   app.quit();
@@ -261,7 +267,15 @@ if (!singleInstance) {
 
   void app.whenReady().then(() => {
     registerIpcHandlers();
-    mainWindow = createMainWindow(() => isQuitting);
+    appIcon = loadAppIcon(appRoot);
+    if (process.platform === "darwin") {
+      if (appIcon && !appIcon.isEmpty()) {
+        app.dock?.setIcon(appIcon);
+      }
+      void app.dock?.show();
+    }
+
+    mainWindow = createMainWindow(() => isQuitting, appIcon);
     panelWindow = createPanelWindow(() => isQuitting);
 
     tray = new YatdTray({
@@ -281,7 +295,7 @@ if (!singleInstance) {
         isQuitting = true;
         app.quit();
       },
-    });
+    }, appRoot);
 
     globalShortcut.register("CommandOrControl+Alt+Y", () => {
       togglePanelWindow();

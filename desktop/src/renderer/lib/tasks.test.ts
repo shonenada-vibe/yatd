@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
+import { resolveAssetPath } from "../../main/assetPaths";
 import { createNdjsonParser, locateYatdBinary } from "../../main/daemon";
 import type { TodoTask } from "../types";
 import {
@@ -109,6 +110,18 @@ describe("locateYatdBinary", () => {
       expect(locateYatdBinary(appRoot, path.join(tmpRoot, "missing"))).toBe(localResourcesBin);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("resolveAssetPath", () => {
+  it("resolves real PNG tray and app icons in desktop/assets", () => {
+    const desktopRoot = path.resolve(__dirname, "../../..");
+    for (const filename of ["trayTemplate.png", "trayTemplate@2x.png", "icon.png"]) {
+      const resolved = resolveAssetPath(desktopRoot, filename, path.join(desktopRoot, "missing"));
+      expect(resolved).not.toBeNull();
+      const header = fs.readFileSync(resolved!).subarray(0, 4);
+      expect(Array.from(header)).toEqual([0x89, 0x50, 0x4e, 0x47]);
     }
   });
 });

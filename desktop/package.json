@@ -41,11 +41,15 @@
     "appId": "com.shonenada.yatd.desktop",
     "productName": "YATD",
     "directories": {
+      "buildResources": "assets",
       "output": "release"
     },
     "files": [
       "dist/**/*",
-      "dist-electron/**/*"
+      "dist-electron/**/*",
+      "assets/icon.png",
+      "assets/trayTemplate.png",
+      "assets/trayTemplate@2x.png"
     ],
     "extraResources": [
       {
@@ -54,6 +58,7 @@
       }
     ],
     "mac": {
+      "icon": "assets/icon.icns",
       "category": "public.app-category.productivity",
       "target": [
         "dmg",

@@ -12,7 +12,7 @@ export function loadRendererUrl(win: BrowserWindow, hash?: string): void {
   }
 }
 
-export function createMainWindow(isQuitting: () => boolean): BrowserWindow {
+export function createMainWindow(isQuitting: () => boolean, icon?: Electron.NativeImage): BrowserWindow {
   const isMac = process.platform === "darwin";
   const win = new BrowserWindow({
     width: 1120,
@@ -21,6 +21,7 @@ export function createMainWindow(isQuitting: () => boolean): BrowserWindow {
     minHeight: 540,
     show: false,
     title: "YATD",
+    ...(icon ? { icon } : {}),
     backgroundColor: isMac ? "#00000000" : "#111318",
     titleBarStyle: isMac ? "hiddenInset" : "default",
     trafficLightPosition: isMac ? { x: 16, y: 16 } : undefined,

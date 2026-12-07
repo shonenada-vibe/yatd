@@ -1,6 +1,6 @@
 ---
 name: yatd
-description: Manage YATD (Yet Another ToDo) tasks synced remotely with Notion across multiple devices using the standalone `yatd` CLI. Use when asked to list, inspect, create, slice, update status, edit, sync, or delete tasks from a headless or desktop terminal.
+description: Manage and automatically synchronize YATD (Yet Another ToDo) tasks with the user's shared Notion task database using the `yatd` CLI. Use whenever creating, starting, updating, or completing a substantial work/coding task so progress stays synced in YATD, as well as when explicitly asked to list, inspect, create, slice, update, sync, or delete tasks.
 ---
 
 # YATD CLI Skill
@@ -17,6 +17,16 @@ yatd auth status
 
 - If not authenticated, ask the user to configure Notion credentials (`yatd auth set-token <token>` or export `YATD_NOTION_TOKEN`), or run `ntn login`.
 - **Never** print, echo, or log `YATD_NOTION_TOKEN`, `config.toml` tokens, or raw credentials.
+
+## Automatic Agent Task Sync
+
+When acting as an autonomous coding or task agent on substantial, actionable work (feature implementation, bug fixes, refactors, research deliverables, multi-step operations), keep YATD synchronized automatically. Skip trivial Q&A, pure explanations, or read-only lookups.
+
+- **Avoid duplicates:** Check open tasks first with `yatd ls --all --json` (or `yatd ls --json`) and reuse an existing matching task ID instead of creating a duplicate.
+- **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects a bound git repo project and gracefully falls back to `Global`/default if unbound; do not pass `-p .` unless the repo is known to be bound). When starting execution, run `yatd start <ID> --wait --json` to set status `Started` and record the `Started` timestamp. For subtasks of an existing Long-term milestone, use `yatd slice <PARENT_ID> "<title>" --wait --json`.
+- **On blocked / review:** Update status with `yatd status <ID> blocked --note "<reason>" --wait --json` or `yatd status <ID> review --note "<summary>" --wait --json`.
+- **On completion:** Once verified and done, run `yatd done <ID> --wait --json` to mark the task `Done` and record `Finished` in Notion.
+- **Fail gracefully:** If `yatd` is unavailable, unauthenticated, or offline, warn briefly and continue the user's work without blocking.
 
 ## 2. Reading Tasks
 

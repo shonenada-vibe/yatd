@@ -17,7 +17,7 @@ export function createMainWindow(isQuitting: () => boolean, icon?: Electron.Nati
   const win = new BrowserWindow({
     width: 1120,
     height: 740,
-    minWidth: 820,
+    minWidth: 520,
     minHeight: 540,
     show: false,
     title: "YATD",

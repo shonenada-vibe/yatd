@@ -75,6 +75,10 @@ body.mode-board {
   background: var(--bg);
 }
 
+.app-shell.sidebar-hidden {
+  grid-template-columns: 1fr;
+}
+
 .sidebar {
   display: flex;
   flex-direction: column;
@@ -286,10 +290,18 @@ body.mode-board {
   -webkit-app-region: drag;
 }
 
+.topbar.topbar-mac-inset {
+  padding-left: 84px;
+}
+
 .topbar-left {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+
+.topbar-toggle-btn {
+  -webkit-app-region: no-drag;
 }
 
 .topbar-title {
@@ -303,6 +315,12 @@ body.mode-board {
   align-items: center;
   gap: 8px;
   -webkit-app-region: no-drag;
+}
+
+.topbar-compact-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .filter-pills {

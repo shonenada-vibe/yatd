@@ -1,10 +1,12 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   CalendarClock,
   FolderKanban,
   Globe,
   Home,
   LayoutPanelTop,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   RefreshCw,
   Settings,
@@ -35,10 +37,19 @@ type SidebarView =
 
 type DailyFilter = "all" | "needs_me" | "started";
 
+const SIDEBAR_STORAGE_KEY = "yatd.sidebarHidden";
+
 export function BoardApp() {
   const store = useYatdStore();
   const [view, setView] = useState<SidebarView>({ kind: "today" });
   const [filter, setFilter] = useState<DailyFilter>("all");
+  const [sidebarHidden, setSidebarHidden] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
   const [dailyInput, setDailyInput] = useState("");
   const [ltInput, setLtInput] = useState("");
   const [sliceTarget, setSliceTarget] = useState<TodoTask | null>(null);
@@ -47,6 +58,25 @@ export function BoardApp() {
   const [showSettings, setShowSettings] = useState(false);
   const [addingProject, setAddingProject] = useState(false);
   const [newProjectName, setNewProjectName] = useState("");
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SIDEBAR_STORAGE_KEY, sidebarHidden ? "1" : "0");
+    } catch {
+      // Ignore storage failures
+    }
+  }, [sidebarHidden]);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === "\\") {
+        e.preventDefault();
+        setSidebarHidden((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
 
   const snapshot = store.snapshot;
   const projects = snapshot?.settings.projects ?? [];
@@ -219,9 +249,12 @@ export function BoardApp() {
     />
   );
 
+  const sidebarShortcut = store.platform === "darwin" ? "⌘\\" : "Ctrl+\\";
+
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
+    <div className={`app-shell ${sidebarHidden ? "sidebar-hidden" : ""}`}>
+      {!sidebarHidden && (
+        <aside className="sidebar">
         <div className="sidebar-drag">YATD</div>
 
         <nav className="nav-section">
@@ -379,11 +412,22 @@ export function BoardApp() {
             </button>
           </div>
         </div>
-      </aside>
+        </aside>
+      )}
 
       <main className="main-area">
-        <header className="topbar">
+        <header className={`topbar ${sidebarHidden && store.platform === "darwin" ? "topbar-mac-inset" : ""}`}>
           <div className="topbar-left">
+            <button
+              type="button"
+              className="icon-btn topbar-toggle-btn"
+              aria-label={sidebarHidden ? "Show sidebar" : "Hide sidebar"}
+              aria-expanded={!sidebarHidden}
+              title={`${sidebarHidden ? "Show" : "Hide"} sidebar (${sidebarShortcut})`}
+              onClick={() => setSidebarHidden((v) => !v)}
+            >
+              {sidebarHidden ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+            </button>
             <h1 className="topbar-title">{viewTitle}</h1>
           </div>
 
@@ -406,6 +450,35 @@ export function BoardApp() {
                     {label}
                   </button>
                 ))}
+              </div>
+            )}
+            {sidebarHidden && (
+              <div className="topbar-compact-actions">
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title={store.isSyncing ? "Syncing…" : "Sync Now"}
+                  disabled={store.isSyncing}
+                  onClick={() => void store.sync()}
+                >
+                  <RefreshCw size={15} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="Toggle Floating Mini Panel"
+                  onClick={() => void window.yatd.togglePanel()}
+                >
+                  <LayoutPanelTop size={15} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="Settings"
+                  onClick={() => setShowSettings(true)}
+                >
+                  <Settings size={15} />
+                </button>
               </div>
             )}
           </div>

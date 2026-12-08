@@ -51,6 +51,26 @@ yatd sync
 
 *(Any `yatd` command will automatically start the daemon if it isn't running.)*
 
+When upgrading after a duplicate-creation fix, first quit the Electron desktop app
+(so it cannot respawn the old daemon), update the CLI **and** desktop build on every
+machine, then stop the old daemon and relaunch. The updated daemon holds exclusive
+runtime/store locks and saves a `YATD Creation ID` property on Notion pages to recover
+queued writes after a lost response. Existing databases are migrated automatically;
+the Notion integration needs permission to edit the data source schema.
+
+Find existing suspected duplicates without deleting or modifying any tasks:
+
+```sh
+yatd ls --all --duplicates --json         # open + today's completed tasks
+yatd ls --all --duplicates --no-daemon    # inspect the local cache only
+```
+
+The duplicate list is advisory; different records may contain important notes or
+progress. For ordinary new tasks, matching unfinished work in the same project,
+parent and schedule is reused when explicitly requested details match. Completed
+work may be created again intentionally. Cross-machine simultaneous creates are
+best-effort checked in Notion; Notion has no atomic uniqueness constraint.
+
 ---
 
 ## 2. Start the Task UI / GUI
@@ -143,7 +163,7 @@ Add this block to each file (if a file already contains your own instructions, *
 
 Keep the user's shared YATD (Notion) task database synchronized via the `yatd` CLI whenever working on substantial, actionable tasks (feature work, bug fixes, refactors, multi-step operations). Skip trivial Q&A or read-only lookups. Refer to the `yatd` skill (`SKILL.md`) for full CLI details.
 
-- **Avoid duplicates:** Check open tasks first with `yatd ls --all --json`. Reuse a matching task ID if one already exists.
+- **Avoid duplicates:** Check open tasks first with `yatd ls --all --done --sync --json`. Reuse a matching task ID if one already exists.
 - **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects bound git repos and falls back to `Global`/default), then mark it active with `yatd start <ID> --wait --json`. For subtasks (including items needing user confirmation), use `yatd sub <PARENT_ID> "<title>" --status review --note "<what to confirm>" --wait --json` (or `yatd sub <PARENT_ID> "<title>" --wait --json`).
 - **On blocked / review:** Update with `yatd status <ID> blocked --note "<reason>" --wait --json` or `yatd status <ID> review --note "<summary>" --wait --json`.
 - **On completion:** Once verified, mark the task complete with `yatd done <ID> --wait --json`.
@@ -161,7 +181,7 @@ cat <<'EOF' >> ~/.gemini/GEMINI.md
 
 Keep the user's shared YATD (Notion) task database synchronized via the `yatd` CLI whenever working on substantial, actionable tasks (feature work, bug fixes, refactors, multi-step operations). Skip trivial Q&A or read-only lookups. Refer to the `yatd` skill (`SKILL.md`) for full CLI details.
 
-- **Avoid duplicates:** Check open tasks first with `yatd ls --all --json`. Reuse a matching task ID if one already exists.
+- **Avoid duplicates:** Check open tasks first with `yatd ls --all --done --sync --json`. Reuse a matching task ID if one already exists.
 - **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects bound git repos and falls back to `Global`/default), then mark it active with `yatd start <ID> --wait --json`. For subtasks (including items needing user confirmation), use `yatd sub <PARENT_ID> "<title>" --status review --note "<what to confirm>" --wait --json` (or `yatd sub <PARENT_ID> "<title>" --wait --json`).
 - **On blocked / review:** Update with `yatd status <ID> blocked --note "<reason>" --wait --json` or `yatd status <ID> review --note "<summary>" --wait --json`.
 - **On completion:** Once verified, mark the task complete with `yatd done <ID> --wait --json`.

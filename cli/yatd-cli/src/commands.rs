@@ -57,6 +57,10 @@ pub struct LsArgs {
     #[arg(long)]
     pub done: bool,
 
+    /// Show suspected duplicates among open and today's completed tasks (read-only)
+    #[arg(long)]
+    pub duplicates: bool,
+
     /// Sync with Notion before listing
     #[arg(long)]
     pub sync: bool,
@@ -302,18 +306,21 @@ pub async fn get_snapshot(no_daemon: bool) -> Result<StoreSnapshot> {
 }
 
 pub async fn get_snapshot_with_sync(no_daemon: bool, sync_first: bool) -> Result<StoreSnapshot> {
+    if sync_first {
+        if no_daemon {
+            return Err(anyhow!("--sync and --no-daemon cannot be combined"));
+        }
+        let client = DaemonClient::default_dir();
+        client.ensure_running().await?;
+        return match client.request(&RpcRequest::Sync { force_full: false }).await? {
+            RpcMessage::Ok { snapshot: Some(s), .. } => Ok(s),
+            RpcMessage::Err { error } => Err(anyhow!(error)),
+            _ => Err(anyhow!("Daemon did not return a synced snapshot")),
+        };
+    }
     if !no_daemon {
         let client = DaemonClient::default_dir();
         if client.ensure_running().await.is_ok() {
-            if sync_first {
-                match client.request(&RpcRequest::Sync { force_full: false }).await? {
-                    RpcMessage::Ok {
-                        snapshot: Some(s), ..
-                    } => return Ok(s),
-                    RpcMessage::Err { error } => return Err(anyhow!(error)),
-                    _ => {}
-                }
-            }
             if let Ok(RpcMessage::Ok {
                 snapshot: Some(s), ..
             }) = client.request(&RpcRequest::Snapshot).await
@@ -351,7 +358,7 @@ pub async fn cmd_ls(args: LsArgs) -> Result<()> {
         .map(|p| (p.data_source_id.as_str(), p))
         .collect();
 
-    let all_tasks: Vec<TodoTask> = if args.done {
+    let all_tasks: Vec<TodoTask> = if args.done || args.duplicates {
         snapshot
             .open
             .iter()
@@ -394,17 +401,21 @@ pub async fn cmd_ls(args: LsArgs) -> Result<()> {
         .collect();
 
     let mut ordered: Vec<&TodoTask> = Vec::new();
-    if !args.long_term {
-        ordered.extend(planner.ranked_daily(&scoped, now));
-    }
-    if !args.daily {
-        ordered.extend(planner.ranked_long_term(&scoped));
-    }
-    if args.done {
-        for t in &scoped {
-            if t.done {
-                ordered.push(t);
-            }
+    if args.duplicates {
+        ordered.extend(scoped.iter().filter(|task| scoped.iter().any(|other| {
+            task.id != other.id && task.same_creation_scope(other)
+        })));
+        ordered.sort_by(|a, b| a.project_id.cmp(&b.project_id)
+            .then(a.title.cmp(&b.title)).then(a.created_time.cmp(&b.created_time)));
+    } else {
+        if !args.long_term {
+            ordered.extend(planner.ranked_daily(&scoped, now));
+        }
+        if !args.daily {
+            ordered.extend(planner.ranked_long_term(&scoped));
+        }
+        if args.done {
+            ordered.extend(scoped.iter().filter(|t| t.done));
         }
     }
 
@@ -622,11 +633,7 @@ pub async fn cmd_add(args: AddArgs) -> Result<()> {
         draft.date = Some(TaskDate::all_day_local(day));
     }
     if let Some(ref pid) = args.parent {
-        let store = LocalStore {
-            data_dir: data_dir(),
-            snapshot: snapshot.clone(),
-            queue: Vec::new(),
-        };
+        let store = LocalStore::from_snapshot(snapshot.clone());
         let resolved_pid = store
             .find_task_by_ref(pid)
             .map(|t| t.id)
@@ -746,11 +753,7 @@ pub async fn cmd_status(args: StatusArgs) -> Result<()> {
         _ => return Err(anyhow!("Could not read snapshot from daemon")),
     };
 
-    let store = LocalStore {
-        data_dir: data_dir(),
-        snapshot,
-        queue: Vec::new(),
-    };
+    let store = LocalStore::from_snapshot(snapshot);
     let task = store
         .find_task_by_ref(&args.id)
         .ok_or_else(|| anyhow!("Task not found: {}", args.id))?;
@@ -790,11 +793,7 @@ pub async fn cmd_note(args: NoteArgs) -> Result<()> {
         } => s,
         _ => return Err(anyhow!("Could not read snapshot")),
     };
-    let store = LocalStore {
-        data_dir: data_dir(),
-        snapshot,
-        queue: Vec::new(),
-    };
+    let store = LocalStore::from_snapshot(snapshot);
     let task = store
         .find_task_by_ref(&args.id)
         .ok_or_else(|| anyhow!("Task not found: {}", args.id))?;
@@ -931,11 +930,7 @@ pub async fn cmd_carry_over(args: TaskIdArgs) -> Result<()> {
 
 pub async fn cmd_show(args: ShowArgs) -> Result<()> {
     let snapshot = get_snapshot_with_sync(args.no_daemon, args.sync).await?;
-    let store = LocalStore {
-        data_dir: data_dir(),
-        snapshot: snapshot.clone(),
-        queue: Vec::new(),
-    };
+    let store = LocalStore::from_snapshot(snapshot.clone());
     let task = store
         .find_task_by_ref(&args.id)
         .ok_or_else(|| anyhow!("Task not found: {}", args.id))?;
@@ -1032,11 +1027,7 @@ pub async fn cmd_edit(args: EditArgs) -> Result<()> {
         } => s,
         _ => return Err(anyhow!("Could not read snapshot from daemon")),
     };
-    let store = LocalStore {
-        data_dir: data_dir(),
-        snapshot,
-        queue: Vec::new(),
-    };
+    let store = LocalStore::from_snapshot(snapshot);
     let task = store
         .find_task_by_ref(&args.id)
         .ok_or_else(|| anyhow!("Task not found: {}", args.id))?;
@@ -1219,6 +1210,7 @@ pub async fn cmd_projects(cmd: ProjectsCommand) -> Result<()> {
             let cfg = LocalConfig::load(&config_dir())?;
             let transport = build_transport(&cfg)
                 .ok_or_else(|| anyhow!("No Notion credentials configured."))?;
+            let _store_lock = crate::ipc::lock_offline_store(&data_dir())?;
             let mut store = LocalStore::load(&data_dir())?;
             let engine = SyncEngine::new(Arc::clone(&transport));
             engine.ensure_initialized(&mut store).await?;
@@ -1263,6 +1255,7 @@ pub async fn cmd_projects(cmd: ProjectsCommand) -> Result<()> {
             let cfg = LocalConfig::load(&config_dir())?;
             let transport = build_transport(&cfg)
                 .ok_or_else(|| anyhow!("No Notion credentials configured."))?;
+            let _store_lock = crate::ipc::lock_offline_store(&data_dir())?;
             let mut store = LocalStore::load(&data_dir())?;
             let engine = SyncEngine::new(Arc::clone(&transport));
             engine.ensure_initialized(&mut store).await?;
@@ -1315,6 +1308,7 @@ pub async fn cmd_projects(cmd: ProjectsCommand) -> Result<()> {
             let cfg = LocalConfig::load(&config_dir())?;
             let transport = build_transport(&cfg)
                 .ok_or_else(|| anyhow!("No Notion credentials configured."))?;
+            let _store_lock = crate::ipc::lock_offline_store(&data_dir())?;
             let mut store = LocalStore::load(&data_dir())?;
             let engine = SyncEngine::new(transport);
             engine.ensure_initialized(&mut store).await?;

@@ -552,7 +552,8 @@ mod tests {
                         "Horizon": { "type": "select" },
                         "Status": { "type": "select" },
                         "Parent ID": { "type": "rich_text" },
-                        "Notes": { "type": "rich_text" }
+                        "Notes": { "type": "rich_text" },
+                        "YATD Creation ID": { "type": "rich_text" }
                     }
                 }))
                 .unwrap());
@@ -585,7 +586,10 @@ mod tests {
                 .unwrap());
             }
             if method == "POST" && path.ends_with("/query") {
-                let pages = self.pages.lock().unwrap().clone();
+                let mut pages = self.pages.lock().unwrap().clone();
+                if let Some(key) = body.as_ref().and_then(|b| b["filter"]["rich_text"]["equals"].as_str()) {
+                    pages.retain(|p| p["properties"]["YATD Creation ID"]["rich_text"][0]["text"]["content"].as_str() == Some(key));
+                }
                 return Ok(serde_json::to_vec(&json!({
                     "object": "list",
                     "results": pages,
@@ -611,6 +615,7 @@ mod tests {
                     "in_trash": false,
                     "properties": {
                         "Name": { "title": [{ "plain_text": props["Name"]["title"][0]["text"]["content"].as_str().unwrap_or("New") }] },
+                        "YATD Creation ID": props["YATD Creation ID"].clone(),
                         "Done": { "checkbox": false },
                         "Horizon": { "select": { "name": "Daily" } },
                         "Status": { "select": { "name": status_name } },
@@ -655,6 +660,48 @@ mod tests {
             .unwrap()
             .unwrap();
         serde_json::from_str(&raw).unwrap()
+    }
+
+    #[tokio::test]
+    async fn simultaneous_create_requests_reuse_one_task_and_post_once() {
+        let base = std::env::temp_dir().join(format!("yt-same-draft-{}", Uuid::new_v4()));
+        let cfg_dir = base.join("cfg");
+        let dt_dir = base.join("dt");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        seed_store_with_project(&dt_dir);
+        let transport = std::sync::Arc::new(SlowMockTransport::new(60));
+        let hub = DaemonHub::new_with_transport(cfg_dir, dt_dir, transport.clone()).unwrap();
+        let (c1, s1) = tokio::io::duplex(8192);
+        let (r1, w1) = tokio::io::split(s1);
+        hub.spawn_client(r1, w1);
+        let (cr1, mut cw1) = tokio::io::split(c1);
+        let mut lines1 = BufReader::new(cr1).lines();
+        let (c2, s2) = tokio::io::duplex(8192);
+        let (r2, w2) = tokio::io::split(s2);
+        hub.spawn_client(r2, w2);
+        let (cr2, mut cw2) = tokio::io::split(c2);
+        let mut lines2 = BufReader::new(cr2).lines();
+        let mut task = TodoTask::new_draft("智能工具管理权限调整为采集管理员");
+        task.project_id = Some("ds-1".into());
+        let req = RpcRequest::CreateTask { task };
+        let (first, second) = tokio::join!(
+            send_rpc(&mut cw1, &mut lines1, &req),
+            send_rpc(&mut cw2, &mut lines2, &req)
+        );
+        match (first, second) {
+            (RpcMessage::Ok { task: Some(a), .. }, RpcMessage::Ok { task: Some(b), .. }) => assert_eq!(a.id, b.id),
+            other => panic!("unexpected responses: {other:?}"),
+        }
+        let response = send_rpc(&mut cw1, &mut lines1, &RpcRequest::Flush).await;
+        match response {
+            RpcMessage::Ok { snapshot: Some(s), .. } => {
+                assert_eq!(s.pending_count, 0);
+                assert_eq!(s.open.len(), 1);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert_eq!(transport.post_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[tokio::test]

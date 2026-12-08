@@ -861,7 +861,15 @@ async fn send_rpc(app: &mut AppState, req: RpcRequest, client: Option<&DaemonCli
             }
             _ => {}
         }
-    } else if let Ok(mut store) = LocalStore::load(&data_dir()) {
+    } else {
+        let _store_lock = match crate::ipc::lock_offline_store(&data_dir()) {
+            Ok(lock) => lock,
+            Err(e) => { app.status_flash = Some(format!("Error: {e}")); return; }
+        };
+        let mut store = match LocalStore::load(&data_dir()) {
+            Ok(store) => store,
+            Err(e) => { app.status_flash = Some(format!("Error: {e}")); return; }
+        };
         match req {
             RpcRequest::CreateTask { task } => {
                 store.enqueue_create(task);

@@ -127,7 +127,6 @@ pub fn addr_file_path(rt_dir: &Path) -> PathBuf {
 }
 
 struct DaemonState {
-    dt_dir: PathBuf,
     store: LocalStore,
     sync_engine: Option<Arc<SyncEngine>>,
     auth_fingerprint: Option<ResolvedAuth>,
@@ -199,7 +198,6 @@ impl DaemonHub {
     pub fn new(cfg_dir: PathBuf, dt_dir: PathBuf, sync_enabled: bool) -> Result<Self> {
         let store = LocalStore::load(&dt_dir)?;
         let state = Arc::new(Mutex::new(DaemonState {
-            dt_dir,
             store,
             sync_engine: None,
             auth_fingerprint: None,
@@ -228,7 +226,6 @@ impl DaemonHub {
     ) -> Result<Self> {
         let store = LocalStore::load(&dt_dir)?;
         let state = Arc::new(Mutex::new(DaemonState {
-            dt_dir,
             store,
             sync_engine: Some(Arc::new(SyncEngine::new(transport))),
             auth_fingerprint: None,
@@ -265,6 +262,26 @@ impl DaemonHub {
     }
 }
 
+/// Keep the file descriptor open for the entire daemon lifetime. The OS releases
+/// the lock after a crash; never unlink the lock file (another process may hold it).
+pub(crate) fn try_daemon_lock(path: &Path) -> Result<Option<std::fs::File>> {
+    use std::fs::{OpenOptions, TryLockError};
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(path).with_context(|| format!("Opening daemon lock {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) => Err(err).with_context(|| format!("Locking {}", path.display())),
+    }
+}
+
+/// Offline TUI/project operations must not race a daemon's in-memory queue.
+pub(crate) fn lock_offline_store(data_dir: &Path) -> Result<std::fs::File> {
+    std::fs::create_dir_all(data_dir)?;
+    try_daemon_lock(&data_dir.join("store.lock"))?
+        .ok_or_else(|| anyhow!("YATD daemon owns the local store; connect to it instead of writing offline"))
+}
+
 pub async fn run_daemon(rt_dir: PathBuf, cfg_dir: PathBuf, dt_dir: PathBuf) -> Result<()> {
     run_daemon_with_sync(rt_dir, cfg_dir, dt_dir, true).await
 }
@@ -276,6 +293,28 @@ pub async fn run_daemon_with_sync(
     sync_enabled: bool,
 ) -> Result<()> {
     std::fs::create_dir_all(&rt_dir)?;
+    let Some(_runtime_lock) = try_daemon_lock(&rt_dir.join("daemon.lock"))? else {
+        return Ok(()); // another caller already started the daemon
+    };
+    // Also guard the data directory if callers use different runtime directory overrides.
+    std::fs::create_dir_all(&dt_dir)?;
+    let Some(_data_lock) = try_daemon_lock(&dt_dir.join("store.lock"))? else {
+        anyhow::bail!("Another YATD daemon is using {}", dt_dir.display());
+    };
+
+    // Legacy versions did not acquire a lock. Do not unlink a live daemon's endpoint.
+    #[cfg(unix)]
+    if socket_path(&rt_dir).exists() {
+        match tokio::net::UnixStream::connect(socket_path(&rt_dir)).await {
+            Ok(_) => return Ok(()),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound) => {},
+            Err(e) => return Err(e).context("Checking existing daemon socket"),
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(addr) = std::fs::read_to_string(addr_file_path(&rt_dir)) {
+        if tokio::net::TcpStream::connect(addr.trim()).await.is_ok() { return Ok(()); }
+    }
     let hub = DaemonHub::new(cfg_dir.clone(), dt_dir, sync_enabled)?;
     let initial_snapshot = {
         let guard = hub.state.lock().await;
@@ -403,13 +442,11 @@ async fn perform_daemon_sync(
         if !guard.sync_enabled {
             return None;
         }
+        // Do not POST an operation that could not be persisted for crash recovery.
+        if let Err(e) = guard.store.save() { return Some(e.to_string()); }
         let engine = ensure_sync_engine(&mut guard, cfg_dir);
         guard.mark_inflight_creates();
-        let copy = LocalStore {
-            data_dir: guard.dt_dir.clone(),
-            snapshot: guard.store.snapshot.clone(),
-            queue: guard.store.queue.clone(),
-        };
+        let copy = guard.store.network_copy();
         (engine, copy)
     };
 
@@ -460,13 +497,10 @@ async fn perform_daemon_flush(
             if !guard.sync_enabled || guard.store.queue.is_empty() {
                 return None;
             }
+            if let Err(e) = guard.store.save() { return Some(e.to_string()); }
             let engine = ensure_sync_engine(&mut guard, cfg_dir);
             guard.mark_inflight_creates();
-            let copy = LocalStore {
-                data_dir: guard.dt_dir.clone(),
-                snapshot: guard.store.snapshot.clone(),
-                queue: guard.store.queue.clone(),
-            };
+            let copy = guard.store.network_copy();
             (engine, copy)
         };
 
@@ -957,11 +991,7 @@ async fn dispatch_request(
                 let mut guard = state.lock().await;
                 let engine = ensure_sync_engine(&mut guard, cfg_dir);
                 guard.mark_inflight_creates();
-                let copy = LocalStore {
-                    data_dir: guard.dt_dir.clone(),
-                    snapshot: guard.store.snapshot.clone(),
-                    queue: guard.store.queue.clone(),
-                };
+                let copy = guard.store.network_copy();
                 (engine, copy)
             };
             let Some(engine) = engine else {
@@ -1021,11 +1051,7 @@ async fn dispatch_request(
                 let mut guard = state.lock().await;
                 let engine = ensure_sync_engine(&mut guard, cfg_dir);
                 guard.mark_inflight_creates();
-                let copy = LocalStore {
-                    data_dir: guard.dt_dir.clone(),
-                    snapshot: guard.store.snapshot.clone(),
-                    queue: guard.store.queue.clone(),
-                };
+                let copy = guard.store.network_copy();
                 (engine, copy)
             };
             let Some(engine) = engine else {
@@ -1105,11 +1131,7 @@ async fn dispatch_request(
                 let mut guard = state.lock().await;
                 let engine = ensure_sync_engine(&mut guard, cfg_dir);
                 guard.mark_inflight_creates();
-                let copy = LocalStore {
-                    data_dir: guard.dt_dir.clone(),
-                    snapshot: guard.store.snapshot.clone(),
-                    queue: guard.store.queue.clone(),
-                };
+                let copy = guard.store.network_copy();
                 (engine, copy)
             };
             let Some(engine) = engine else {
@@ -1435,5 +1457,23 @@ impl DaemonClient {
             }
         }
         Err(anyhow!("Timed out waiting for yatd daemon to start"))
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn only_one_daemon_can_hold_lock_and_lock_recovers_on_exit() {
+        let dir = std::env::temp_dir().join(format!("yatd-lock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("daemon.lock");
+        let first = try_daemon_lock(&path).unwrap().unwrap();
+        assert!(try_daemon_lock(&path).unwrap().is_none());
+        drop(first);
+        let second = try_daemon_lock(&path).unwrap().unwrap();
+        drop(second);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -22,7 +22,7 @@ yatd auth status
 
 When acting as an autonomous coding or task agent on substantial, actionable work (feature implementation, bug fixes, refactors, research deliverables, multi-step operations), keep YATD synchronized automatically. Skip trivial Q&A, pure explanations, or read-only lookups.
 
-- **Avoid duplicates:** Check open tasks first with `yatd ls --all --json` (or `yatd ls --json`) and reuse an existing matching task ID instead of creating a duplicate.
+- **Avoid duplicates:** Check current tasks first with `yatd ls --all --done --sync --json` and reuse an existing matching task ID instead of creating a duplicate. If the lookup fails, do not blindly add another task. After an ambiguous write failure, check the existing task and pending sync before retrying.
 - **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects a bound git repo project and gracefully falls back to `Global`/default if unbound; do not pass `-p .` unless the repo is known to be bound). When starting execution, run `yatd start <ID> --wait --json` to set status `Started` and record the `Started` timestamp.
 - **On subtasks & confirmation items:** When working on a large requirement that spawns subtasks or items needing user confirmation, create subtasks under the parent task with `yatd sub <PARENT_ID> "<title>" --wait --json` (or `yatd sub <PARENT_ID> "<title>" --status review --note "<what to confirm>" --wait --json` to surface it in **Needs Me**). Both `sub` and `subtask` alias `slice` and work on any Daily or Long-term parent.
 - **On blocked / review:** Update status with `yatd status <ID> blocked --note "<reason>" --wait --json` or `yatd status <ID> review --note "<summary>" --wait --json`.

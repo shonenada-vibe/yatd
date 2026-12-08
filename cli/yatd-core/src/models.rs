@@ -256,6 +256,26 @@ impl TodoTask {
         }
     }
 
+    /// Identity of a task occurrence, independent of its mutable status or notes.
+    pub fn same_creation_scope(&self, other: &Self) -> bool {
+        self.project_id == other.project_id
+            && self.title.trim() == other.title.trim()
+            && self.parent_id == other.parent_id
+            && self.horizon == other.horizon
+            && self.date == other.date
+            && self.repeat == other.repeat
+    }
+
+    /// Reuse unfinished work without discarding explicitly requested task details.
+    pub fn matches_open_draft(&self, draft: &Self) -> bool {
+        !self.done && !draft.done
+            && self.same_creation_scope(draft)
+            && draft.priority.is_none_or(|priority| self.priority == Some(priority))
+            && draft.planned_start.is_none_or(|start| self.planned_start == Some(start))
+            && (draft.status == TaskStatus::Open || self.status == draft.status)
+            && draft.notes.as_ref().is_none_or(|notes| self.notes.as_ref() == Some(notes))
+    }
+
     pub fn tracks_time(&self) -> bool {
         self.repeat.is_none()
     }
@@ -561,7 +581,9 @@ impl Schema {
     pub const NOTES: &'static str = "Notes";
     pub const SHORT_ID: &'static str = "ID";
 
-    pub const SCHEMA_VERSION: u32 = 2;
+    pub const CREATE_OP_ID: &'static str = "YATD Creation ID";
+
+    pub const SCHEMA_VERSION: u32 = 3;
 
     /// Properties added safely via `PATCH /v1/data_sources/{id}` to older YATD databases.
     pub fn added_properties() -> Vec<(&'static str, Value)> {
@@ -597,6 +619,7 @@ impl Schema {
             ),
             (Self::PARENT_ID, json!({ "rich_text": {} })),
             (Self::NOTES, json!({ "rich_text": {} })),
+            (Self::CREATE_OP_ID, json!({ "rich_text": {} })),
         ]
     }
 
@@ -663,7 +686,8 @@ impl Schema {
                 }
             },
             Self::PARENT_ID: { "rich_text": {} },
-            Self::NOTES: { "rich_text": {} }
+            Self::NOTES: { "rich_text": {} },
+            Self::CREATE_OP_ID: { "rich_text": {} }
         });
 
         if let Some(prefix) = id_prefix {

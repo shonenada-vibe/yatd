@@ -215,12 +215,14 @@ mod tests {
     struct MockTransport {
         requests: Mutex<Vec<(String, String)>>,
         pages: Mutex<Vec<Value>>,
+        lose_create_response: std::sync::atomic::AtomicBool,
     }
 
     impl MockTransport {
         fn new() -> Self {
             Self {
                 requests: Mutex::new(Vec::new()),
+                lose_create_response: std::sync::atomic::AtomicBool::new(false),
                 pages: Mutex::new(vec![json!({
                     "object": "page",
                     "id": "page-1",
@@ -263,7 +265,8 @@ mod tests {
                         "Horizon": { "type": "select" },
                         "Status": { "type": "select" },
                         "Parent ID": { "type": "rich_text" },
-                        "Notes": { "type": "rich_text" }
+                        "Notes": { "type": "rich_text" },
+                        "YATD Creation ID": { "type": "rich_text" }
                     }
                 }))
                 .unwrap());
@@ -296,7 +299,10 @@ mod tests {
                 .unwrap());
             }
             if method == "POST" && path.ends_with("/query") {
-                let pages = self.pages.lock().unwrap().clone();
+                let mut pages = self.pages.lock().unwrap().clone();
+                if let Some(key) = body.as_ref().and_then(|b| b["filter"]["rich_text"]["equals"].as_str()) {
+                    pages.retain(|p| p["properties"]["YATD Creation ID"]["rich_text"][0]["text"]["content"].as_str() == Some(key));
+                }
                 return Ok(serde_json::to_vec(&json!({
                     "object": "list",
                     "results": pages,
@@ -314,12 +320,16 @@ mod tests {
                     "in_trash": false,
                     "properties": {
                         "Name": { "title": [{ "plain_text": props["Name"]["title"][0]["text"]["content"].as_str().unwrap_or("New") }] },
+                        "YATD Creation ID": props["YATD Creation ID"].clone(),
                         "Done": { "checkbox": false },
                         "Horizon": { "select": { "name": "Daily" } },
                         "Status": { "select": { "name": "Open" } }
                     }
                 });
                 self.pages.lock().unwrap().push(new_page.clone());
+                if self.lose_create_response.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    return Err(NotionError::UnexpectedResponse("lost POST response".into()));
+                }
                 return Ok(serde_json::to_vec(&new_page).unwrap());
             }
             if method == "PATCH" && path.starts_with("/v1/pages/") {
@@ -327,6 +337,80 @@ mod tests {
             }
             Ok(b"{}".to_vec())
         }
+    }
+
+    #[tokio::test]
+    async fn lost_create_response_recovers_same_page_after_restart_even_if_done() {
+        let dir = std::env::temp_dir().join(format!("yatd-idempotent-{}", Uuid::new_v4()));
+        let mut store = LocalStore::load(&dir).unwrap();
+        let mut draft = TodoTask::new_draft("Retry safely");
+        draft.project_id = Some("ds-1".into());
+        let local = store.enqueue_create(draft);
+        let transport = Arc::new(MockTransport::new());
+        transport.lose_create_response.store(true, std::sync::atomic::Ordering::SeqCst);
+        let engine = SyncEngine::new(transport.clone());
+        assert!(engine.flush_queue(&mut store).await.is_err());
+        assert_eq!(store.queue.len(), 1);
+        // The page can be completed by another client before recovery.
+        {
+            let mut pages = transport.pages.lock().unwrap();
+            let page = pages.last_mut().unwrap();
+            page["properties"]["Done"] = json!({"checkbox": true});
+            page["properties"]["Status"] = json!({"select": {"name": "Done"}});
+        }
+        drop(store);
+        let mut store = LocalStore::load(&dir).unwrap();
+        engine.flush_queue(&mut store).await.unwrap();
+        assert!(store.queue.is_empty());
+        assert!(!store.snapshot.open.iter().any(|t| t.id == local.id));
+        assert_eq!(store.snapshot.done_today[0].id, "page-created");
+        assert_eq!(transport.requests.lock().unwrap().iter().filter(|(method, path)| method == "POST" && path == "/v1/pages").count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn duplicate_open_drafts_reuse_id_but_different_scope_stays_distinct() {
+        let mut store = LocalStore::from_snapshot(StoreSnapshot::default());
+        let mut draft = TodoTask::new_draft("Fix issue");
+        draft.project_id = Some("ds-1".into());
+        let first = store.enqueue_create(draft.clone());
+        assert_eq!(store.enqueue_create(draft.clone()).id, first.id);
+        assert_eq!(store.queue.len(), 1);
+        let mut child = draft.clone();
+        child.parent_id = Some("parent-1".into());
+        assert_ne!(store.enqueue_create(child).id, first.id);
+        let mut different_date = draft.clone();
+        different_date.date = Some(TaskDate::all_day_local(NaiveDate::from_ymd_opt(2026, 12, 9).unwrap()));
+        assert_ne!(store.enqueue_create(different_date).id, first.id);
+        draft.project_id = Some("ds-2".into());
+        assert_ne!(store.enqueue_create(draft).id, first.id);
+        assert_eq!(store.queue.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn remote_open_task_is_reused_for_stale_local_cache() {
+        let mut store = LocalStore::from_snapshot(StoreSnapshot::default());
+        let mut draft = TodoTask::new_draft("Existing task");
+        draft.project_id = Some("ds-1".into());
+        store.enqueue_create(draft);
+        let transport = Arc::new(MockTransport::new());
+        SyncEngine::new(transport.clone()).flush_queue(&mut store).await.unwrap();
+        assert_eq!(store.snapshot.open.len(), 1);
+        assert_eq!(store.snapshot.open[0].id, "page-1");
+        assert!(!transport.requests.lock().unwrap().iter().any(|(method, path)| method == "POST" && path == "/v1/pages"));
+    }
+
+    #[test]
+    fn network_copy_never_overwrites_live_queue() {
+        let dir = std::env::temp_dir().join(format!("yatd-copy-{}", Uuid::new_v4()));
+        let mut live = LocalStore::load(&dir).unwrap();
+        live.enqueue_create(TodoTask::new_draft("First"));
+        let mut copy = live.network_copy();
+        live.enqueue_create(TodoTask::new_draft("Second"));
+        copy.queue.clear();
+        copy.save().unwrap();
+        assert_eq!(LocalStore::load(&dir).unwrap().queue.len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

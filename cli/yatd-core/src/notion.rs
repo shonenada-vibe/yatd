@@ -321,10 +321,40 @@ impl NotionSource {
         Ok(all)
     }
 
+    /// The same persisted operation UUID is written on the page and queried before
+    /// posting again. This also recovers a page whose POST response was lost.
+    pub async fn create_idempotent(&self, task: &TodoTask, op_id: &str) -> Result<TodoTask, NotionError> {
+        let existing = self.query(json!({
+            "property": Schema::CREATE_OP_ID,
+            "rich_text": { "equals": op_id }
+        })).await?;
+        if let Some(created) = existing.into_iter().min_by_key(|t| (t.created_time, t.id.clone())) {
+            return Ok(created);
+        }
+        // A different client may have already created the same unfinished task.
+        if !task.done {
+            let existing = self.open_tasks_titled(&task.title).await?;
+            if let Some(created) = existing.into_iter()
+                .filter(|t| t.matches_open_draft(task))
+                .min_by_key(|t| (t.created_time, t.id.clone())) {
+                return Ok(created);
+            }
+        }
+        self.create_with_operation(task, Some(op_id)).await
+    }
+
     pub async fn create(&self, task: &TodoTask) -> Result<TodoTask, NotionError> {
+        self.create_with_operation(task, None).await
+    }
+
+    async fn create_with_operation(&self, task: &TodoTask, op_id: Option<&str>) -> Result<TodoTask, NotionError> {
+        let mut properties = properties_for_task(task);
+        if let Some(op_id) = op_id {
+            properties.insert(Schema::CREATE_OP_ID.into(), json!({ "rich_text": rich_text_items(op_id, 2000) }));
+        }
         let body = json!({
             "parent": { "type": "data_source_id", "data_source_id": self.data_source_id },
-            "properties": Value::Object(properties_for_task(task))
+            "properties": Value::Object(properties)
         });
         let data = self.transport.api("/v1/pages", "POST", Some(body)).await?;
         let page: Value = serde_json::from_slice(&data)

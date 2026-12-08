@@ -97,6 +97,7 @@ pub struct LocalStore {
     pub data_dir: PathBuf,
     pub snapshot: StoreSnapshot,
     pub queue: Vec<QueuedMutation>,
+    persist: bool,
 }
 
 fn permission_denied_dir_error(data_dir: &Path) -> anyhow::Error {
@@ -150,12 +151,15 @@ impl LocalStore {
                 if !meta.is_dir() {
                     anyhow::bail!("{} exists and is not a directory", data_dir.display());
                 }
-                Self::read_from_dir(data_dir)
+                let mut store = Self::read_from_dir(data_dir)?;
+                store.persist = false;
+                Ok(store)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self {
                 data_dir: data_dir.to_path_buf(),
                 snapshot: StoreSnapshot::default(),
                 queue: Vec::new(),
+                persist: false,
             }),
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 Err(permission_denied_dir_error(data_dir))
@@ -190,13 +194,38 @@ impl LocalStore {
             data_dir: data_dir.to_path_buf(),
             snapshot,
             queue: Vec::new(),
+            persist: true,
         };
         store.queue = queue.drain(..).collect();
         store.snapshot.pending_count = store.queue.len();
         Ok(store)
     }
 
+    /// Read-only view of a snapshot, with no disk writes.
+    pub fn from_snapshot(snapshot: StoreSnapshot) -> Self {
+        Self {
+            data_dir: PathBuf::new(),
+            snapshot,
+            queue: Vec::new(),
+            persist: false,
+        }
+    }
+
+    /// The live daemon is the sole writer. Network work must not overwrite the
+    /// queue on disk with a stale copy while another RPC queues a mutation.
+    pub fn network_copy(&self) -> Self {
+        Self {
+            data_dir: self.data_dir.clone(),
+            snapshot: self.snapshot.clone(),
+            queue: self.queue.clone(),
+            persist: false,
+        }
+    }
+
     pub fn save(&self) -> Result<()> {
+        if !self.persist {
+            return Ok(());
+        }
         fs::create_dir_all(&self.data_dir)?;
         let mut snap = self.snapshot.clone();
         snap.pending_count = self.queue.len();
@@ -239,8 +268,14 @@ impl LocalStore {
             .clone()
             .or_else(|| self.snapshot.settings.projects.first().map(|p| p.data_source_id.clone()))
             .unwrap_or_default();
-        task.id = local_id.clone();
         task.project_id = Some(project_id.clone());
+        task.title = task.title.trim().to_string();
+        if let Some(existing) = self.snapshot.open.iter()
+            .filter(|t| t.matches_open_draft(&task))
+            .min_by_key(|t| (t.created_time, t.id.clone())) {
+            return existing.clone();
+        }
+        task.id = local_id.clone();
         task.created_time = Utc::now();
 
         self.snapshot.open.push(task.clone());
@@ -365,6 +400,7 @@ impl LocalStore {
         } else {
             self.snapshot.open = synced_snapshot.open;
             self.snapshot.done_today = synced_snapshot.done_today;
+            self.snapshot.schema_versions.extend(synced_snapshot.schema_versions);
             self.snapshot.last_error = None;
         }
 
@@ -571,6 +607,9 @@ impl SyncEngine {
         store: &mut LocalStore,
         report: &mut FlushReport,
     ) -> Result<(), NotionError> {
+        if !store.queue.is_empty() {
+            store.save().map_err(|e| NotionError::UnexpectedResponse(format!("Could not persist task operations: {e}")))?;
+        }
         while !store.queue.is_empty() {
             let item = store.queue[0].clone();
             let op_id = item.op_id().to_string();
@@ -587,12 +626,20 @@ impl SyncEngine {
                         }
                     }
                     let src = NotionSource::new(&project_id, Arc::clone(&self.transport));
-                    let created = src.create(&task).await?;
+                    // A queued create can precede normal schema sync (including
+                    // pending creates carried over from an older installation).
+                    if store.snapshot.schema_versions.get(&project_id).copied() != Some(Schema::SCHEMA_VERSION) {
+                        src.ensure_schema().await?;
+                        store.snapshot.schema_versions.insert(project_id.clone(), Schema::SCHEMA_VERSION);
+                    }
+                    let created = src.create_idempotent(&task, &op_id).await?;
                     report.id_remap.insert(local_id.clone(), created.id.clone());
-                    for t in &mut store.snapshot.open {
-                        if t.id == local_id {
-                            *t = created.clone();
-                        }
+                    store.snapshot.open.retain(|t| t.id != local_id && t.id != created.id);
+                    store.snapshot.done_today.retain(|t| t.id != local_id && t.id != created.id);
+                    if created.done {
+                        store.snapshot.done_today.push(created);
+                    } else {
+                        store.snapshot.open.push(created);
                     }
                 }
                 QueuedMutation::Update {
@@ -604,6 +651,17 @@ impl SyncEngine {
                     let resolved_id = report.id_remap.get(&task_id).cloned().unwrap_or(task_id);
                     let src = NotionSource::new(&project_id, Arc::clone(&self.transport));
                     src.update(&resolved_id, &changes).await?;
+                    let updated = store.snapshot.open.iter().chain(store.snapshot.done_today.iter())
+                        .find(|t| t.id == resolved_id).map(|t| t.applying(&changes));
+                    if let Some(updated) = updated {
+                        store.snapshot.open.retain(|t| t.id != resolved_id);
+                        store.snapshot.done_today.retain(|t| t.id != resolved_id);
+                        if updated.done {
+                            store.snapshot.done_today.push(updated);
+                        } else {
+                            store.snapshot.open.push(updated);
+                        }
+                    }
                 }
                 QueuedMutation::Trash {
                     task_id,
@@ -617,6 +675,9 @@ impl SyncEngine {
             }
             report.flushed_op_ids.insert(op_id);
             store.queue.remove(0);
+            for mutation in &mut store.queue {
+                mutation.remap_local_id(&report.id_remap);
+            }
             store.snapshot.pending_count = store.queue.len();
             let _ = store.save();
         }

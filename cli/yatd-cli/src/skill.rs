@@ -11,6 +11,7 @@ pub enum SkillTarget {
     Agents,
     Claude,
     Codex,
+    Grok,
     Antigravity,
     AntigravityCli,
     AntigravityIde,
@@ -117,6 +118,7 @@ pub fn all_preset_paths(home: &Path) -> Vec<(&'static str, PathBuf)> {
         ("agents", home.join(".agents/skills/yatd/SKILL.md")),
         ("claude", home.join(".claude/skills/yatd/SKILL.md")),
         ("codex", home.join(".codex/skills/yatd/SKILL.md")),
+        ("grok", home.join(".grok/skills/yatd/SKILL.md")),
         ("antigravity", home.join(".gemini/antigravity/skills/yatd/SKILL.md")),
         ("antigravity-cli", home.join(".gemini/antigravity-cli/skills/yatd/SKILL.md")),
         ("antigravity-ide", home.join(".gemini/antigravity-ide/skills/yatd/SKILL.md")),
@@ -128,6 +130,7 @@ pub fn resolve_target_paths(home: &Path, target: SkillTarget) -> Vec<(&'static s
         SkillTarget::Agents => vec![("agents", home.join(".agents/skills/yatd/SKILL.md"))],
         SkillTarget::Claude => vec![("claude", home.join(".claude/skills/yatd/SKILL.md"))],
         SkillTarget::Codex => vec![("codex", home.join(".codex/skills/yatd/SKILL.md"))],
+        SkillTarget::Grok => vec![("grok", home.join(".grok/skills/yatd/SKILL.md"))],
         SkillTarget::Antigravity => {
             vec![("antigravity", home.join(".gemini/antigravity/skills/yatd/SKILL.md"))]
         }
@@ -144,6 +147,9 @@ pub fn resolve_target_paths(home: &Path, target: SkillTarget) -> Vec<(&'static s
             ];
             if home.join(".codex").exists() {
                 out.push(("codex", home.join(".codex/skills/yatd/SKILL.md")));
+            }
+            if home.join(".grok").exists() {
+                out.push(("grok", home.join(".grok/skills/yatd/SKILL.md")));
             }
             if home.join(".gemini/antigravity").exists() {
                 out.push(("antigravity", home.join(".gemini/antigravity/skills/yatd/SKILL.md")));
@@ -252,6 +258,7 @@ mod tests {
     fn resolve_target_all_includes_existing_optional_agent_dirs() {
         let home = std::env::temp_dir().join(format!("yatd-skill-home-{}", Uuid::new_v4()));
         fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir_all(home.join(".grok")).unwrap();
         fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
         fs::create_dir_all(home.join(".gemini/antigravity-ide")).unwrap();
 
@@ -260,6 +267,7 @@ mod tests {
         assert!(labels.contains(&"agents"));
         assert!(labels.contains(&"claude"));
         assert!(labels.contains(&"codex"));
+        assert!(labels.contains(&"grok"));
         assert!(!labels.contains(&"antigravity"));
         assert!(labels.contains(&"antigravity-cli"));
         assert!(labels.contains(&"antigravity-ide"));
@@ -268,8 +276,12 @@ mod tests {
     }
 
     #[test]
-    fn resolve_antigravity_cli_and_ide_targets_directly() {
+    fn resolve_antigravity_cli_ide_and_grok_targets_directly() {
         let home = PathBuf::from("/tmp/yatd-skill-home-direct");
+        assert_eq!(
+            resolve_target_paths(&home, SkillTarget::Grok),
+            vec![("grok", home.join(".grok/skills/yatd/SKILL.md"))]
+        );
         assert_eq!(
             resolve_target_paths(&home, SkillTarget::AntigravityCli),
             vec![(
@@ -292,6 +304,7 @@ mod tests {
                 "agents",
                 "claude",
                 "codex",
+                "grok",
                 "antigravity",
                 "antigravity-cli",
                 "antigravity-ide",

@@ -24,7 +24,7 @@ Options:
   --from-source <PATH>    Build from an existing local YATD repository checkout
   --repo <URL>            Git repository URL when cloning remotely
   --with-skill            Install the YATD agent SKILL.md after building
-  --skill-target <NAME>   Skill target: agents | claude | codex | antigravity | antigravity-cli | antigravity-ide | all (default: agents)
+  --skill-target <NAME>   Skill target: agents | claude | codex | grok | antigravity | antigravity-cli | antigravity-ide | all (default: agents)
   --token <TOKEN>         Configure Notion integration token via `yatd auth set-token`
   --no-sync               Skip initial `yatd sync` even if `--token` is provided
   -h, --help              Show this help

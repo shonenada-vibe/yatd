@@ -118,6 +118,7 @@ Installed skill targets:
 - `~/.agents/skills/yatd/SKILL.md` (shared `.agents` skill root)
 - `~/.claude/skills/yatd/SKILL.md` (Claude Code)
 - `~/.codex/skills/yatd/SKILL.md` (Codex)
+- `~/.grok/skills/yatd/SKILL.md` (Grok)
 - `~/.gemini/antigravity/skills/yatd/SKILL.md` (Antigravity)
 - `~/.gemini/antigravity-cli/skills/yatd/SKILL.md` (Antigravity CLI)
 - `~/.gemini/antigravity-ide/skills/yatd/SKILL.md` (Antigravity IDE, if present)
@@ -132,6 +133,7 @@ Rule locations:
 
 - **Antigravity:** `~/.gemini/GEMINI.md` and symlink `~/.gemini/config/GEMINI.md -> ~/.gemini/GEMINI.md`
 - **Codex:** `~/.codex/AGENTS.md`
+- **Grok:** `~/.grok/AGENTS.md`
 - **Claude Code:** `~/.claude/CLAUDE.md`
 
 Add this block to each file (if a file already contains your own instructions, **append** `>>` instead of overwriting `>`):
@@ -152,7 +154,7 @@ Keep the user's shared YATD (Notion) task database synchronized via the `yatd` C
 Quick setup snippet for fresh machines (inspect existing files first before overwriting):
 
 ```sh
-mkdir -p ~/.gemini/config ~/.codex ~/.claude
+mkdir -p ~/.gemini/config ~/.codex ~/.grok ~/.claude
 
 cat <<'EOF' >> ~/.gemini/GEMINI.md
 # YATD Task Synchronization
@@ -169,6 +171,7 @@ EOF
 
 ln -sf ~/.gemini/GEMINI.md ~/.gemini/config/GEMINI.md
 cat ~/.gemini/GEMINI.md >> ~/.codex/AGENTS.md
+cat ~/.gemini/GEMINI.md >> ~/.grok/AGENTS.md
 cat ~/.gemini/GEMINI.md >> ~/.claude/CLAUDE.md
 ```
 

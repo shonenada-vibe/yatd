@@ -198,18 +198,83 @@ export function rankLongTermTasks(tasks: TodoTask[]): TodoTask[] {
     });
 }
 
-export function computeChildProgress(tasks: TodoTask[]): Map<string, { done: number; total: number }> {
-  const map = new Map<string, { done: number; total: number }>();
+export interface ChildProgress {
+  done: number;
+  total: number;
+  needsReview: number;
+}
+
+export function computeChildProgress(tasks: TodoTask[]): Map<string, ChildProgress> {
+  const map = new Map<string, ChildProgress>();
   for (const task of tasks) {
-    if (!task.parentId) continue;
-    const entry = map.get(task.parentId) ?? { done: 0, total: 0 };
+    if (!task.parentId || task.parentId === task.id) continue;
+    const entry = map.get(task.parentId) ?? { done: 0, total: 0, needsReview: 0 };
     entry.total += 1;
-    if (task.done || task.status === "Done") {
+    const isDone = task.done || task.status === "Done";
+    if (isDone) {
       entry.done += 1;
+    } else if (needsAttention(task.status)) {
+      entry.needsReview += 1;
     }
     map.set(task.parentId, entry);
   }
   return map;
+}
+
+function subtaskSortRank(t: TodoTask): number {
+  if (t.done || t.status === "Done") return 3;
+  if (needsAttention(t.status)) return 0;
+  if (t.status === "Started") return 1;
+  return 2;
+}
+
+export function buildChildMap(tasks: TodoTask[]): Map<string, TodoTask[]> {
+  const map = new Map<string, TodoTask[]>();
+  for (const task of tasks) {
+    if (!task.parentId || task.parentId === task.id) continue;
+    const list = map.get(task.parentId) ?? [];
+    list.push(task);
+    map.set(task.parentId, list);
+  }
+  for (const list of map.values()) {
+    list.sort((a, b) => {
+      const ra = subtaskSortRank(a);
+      const rb = subtaskSortRank(b);
+      if (ra !== rb) return ra - rb;
+      return new Date(a.createdTime).getTime() - new Date(b.createdTime).getTime();
+    });
+  }
+  return map;
+}
+
+export function getRootTasksForList(tasks: TodoTask[]): TodoTask[] {
+  const visibleIds = new Set(tasks.map((t) => t.id));
+  return tasks.filter(
+    (t) => !t.parentId || t.parentId === t.id || !visibleIds.has(t.parentId),
+  );
+}
+
+export function collectDescendantIds(rootId: string, tasks: TodoTask[]): Set<string> {
+  const byParent = new Map<string, string[]>();
+  for (const t of tasks) {
+    if (!t.parentId || t.parentId === t.id) continue;
+    const list = byParent.get(t.parentId) ?? [];
+    list.push(t.id);
+    byParent.set(t.parentId, list);
+  }
+  const descendants = new Set<string>();
+  const queue = [...(byParent.get(rootId) ?? [])];
+  while (queue.length > 0) {
+    const id = queue.shift()!;
+    if (id === rootId || descendants.has(id)) continue;
+    descendants.add(id);
+    for (const childId of byParent.get(id) ?? []) {
+      if (!descendants.has(childId)) {
+        queue.push(childId);
+      }
+    }
+  }
+  return descendants;
 }
 
 export function getOverdueDailyTasks(tasks: TodoTask[], now = new Date(), dayStartHour = 4): TodoTask[] {

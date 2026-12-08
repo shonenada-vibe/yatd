@@ -16,9 +16,11 @@ import {
 
 import { useYatdStore } from "../hooks/useYatdStore";
 import {
+  buildChildMap,
   computeChildProgress,
   formatShortTime,
   getOverdueDailyTasks,
+  getRootTasksForList,
   getTimelineTasks,
   rankDailyTasks,
   rankLongTermTasks,
@@ -52,8 +54,10 @@ export function BoardApp() {
   });
   const [dailyInput, setDailyInput] = useState("");
   const [ltInput, setLtInput] = useState("");
-  const [sliceTarget, setSliceTarget] = useState<TodoTask | null>(null);
-  const [sliceInput, setSliceInput] = useState("");
+  const [subtaskParentId, setSubtaskParentId] = useState<string | null>(null);
+  const [subtaskInput, setSubtaskInput] = useState("");
+  const [subtaskForReview, setSubtaskForReview] = useState(false);
+  const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [addingProject, setAddingProject] = useState(false);
@@ -96,6 +100,12 @@ export function BoardApp() {
   const regularProjects = projects.filter((p) => p.kind !== "global" && p.kind !== "personal");
 
   const progressMap = useMemo(() => computeChildProgress(allTasks), [allTasks]);
+  const childMap = useMemo(() => buildChildMap(allTasks), [allTasks]);
+  const taskMap = useMemo(() => {
+    const map = new Map<string, TodoTask>();
+    for (const t of allTasks) map.set(t.id, t);
+    return map;
+  }, [allTasks]);
 
   const now = new Date();
   const allDaily = useMemo(() => rankDailyTasks(openTasks, now, dayStartHour), [openTasks, dayStartHour]);
@@ -202,12 +212,40 @@ export function BoardApp() {
     });
   };
 
-  const handleSliceSubmit = async (e: React.FormEvent) => {
+  const openSubtaskForm = (parentId: string) => {
+    setSubtaskParentId(parentId);
+    setSubtaskInput("");
+    setSubtaskForReview(false);
+    setCollapsedIds((prev) => {
+      if (!prev.has(parentId)) return prev;
+      const next = new Set(prev);
+      next.delete(parentId);
+      return next;
+    });
+  };
+
+  const toggleExpand = (taskId: string) => {
+    setCollapsedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(taskId)) {
+        next.delete(taskId);
+      } else {
+        next.add(taskId);
+      }
+      return next;
+    });
+  };
+
+  const handleSubtaskSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!sliceTarget || !sliceInput.trim()) return;
-    await store.sliceTask(sliceTarget.id, sliceInput.trim());
-    setSliceTarget(null);
-    setSliceInput("");
+    if (!subtaskParentId || !subtaskInput.trim()) return;
+    const title = subtaskInput.trim();
+    setSubtaskInput("");
+    await store.sliceTask(
+      subtaskParentId,
+      title,
+      subtaskForReview ? { status: "Review" } : undefined,
+    );
   };
 
   const handleStatusChange = (task: TodoTask, next: TaskStatus) => {
@@ -223,31 +261,101 @@ export function BoardApp() {
     }
   };
 
-  const renderTask = (task: TodoTask, showProjectBadge: boolean) => (
-    <TaskRow
-      key={task.id}
-      task={task}
-      project={task.projectId ? projectMap.get(task.projectId) : undefined}
-      progress={progressMap.get(task.id)}
-      showProjectBadge={showProjectBadge}
-      selected={task.id === selectedTaskId}
-      dayStartHour={dayStartHour}
-      onSelect={() => setSelectedTaskId(task.id)}
-      onToggleDone={() =>
-        task.done ? void store.reopenTask(task.id) : void store.completeTask(task.id)
-      }
-      onStart={() => void store.startTask(task.id)}
-      onStatusChange={(next) => handleStatusChange(task, next)}
-      onSlice={
-        task.horizon === "Long-term"
-          ? () => {
-              setSliceTarget(task);
-              setSliceInput("");
-            }
-          : undefined
-      }
-    />
-  );
+  const renderTaskNode = (
+    task: TodoTask,
+    showProjectBadge: boolean,
+    isSubtask: boolean,
+    showParentChip: boolean,
+    visited: Set<string>,
+  ): React.ReactNode => {
+    if (visited.has(task.id)) return null;
+    const nextVisited = new Set(visited);
+    nextVisited.add(task.id);
+
+    const children = childMap.get(task.id) ?? [];
+    const hasChildren = children.length > 0;
+    const expanded = !collapsedIds.has(task.id);
+    const showingInlineForm = subtaskParentId === task.id;
+    const parentTask =
+      showParentChip && task.parentId ? taskMap.get(task.parentId) : undefined;
+
+    return (
+      <div key={task.id} className="task-node">
+        <TaskRow
+          task={task}
+          project={task.projectId ? projectMap.get(task.projectId) : undefined}
+          progress={progressMap.get(task.id)}
+          parentTask={parentTask}
+          isSubtask={isSubtask}
+          hasChildren={hasChildren}
+          expanded={expanded}
+          onToggleExpand={() => toggleExpand(task.id)}
+          showProjectBadge={showProjectBadge}
+          selected={task.id === selectedTaskId}
+          dayStartHour={dayStartHour}
+          onSelect={() => setSelectedTaskId(task.id)}
+          onToggleDone={() =>
+            task.done ? void store.reopenTask(task.id) : void store.completeTask(task.id)
+          }
+          onStart={() => void store.startTask(task.id)}
+          onStatusChange={(next) => handleStatusChange(task, next)}
+          onAddSubtask={() => openSubtaskForm(task.id)}
+        />
+
+        {((hasChildren && expanded) || showingInlineForm) && (
+          <div className="subtask-group">
+            {hasChildren &&
+              expanded &&
+              children.map((child) =>
+                renderTaskNode(child, showProjectBadge, true, false, nextVisited),
+              )}
+            {showingInlineForm && (
+              <form
+                className="subtask-inline-form"
+                onSubmit={(e) => void handleSubtaskSubmit(e)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    setSubtaskParentId(null);
+                  }
+                }}
+              >
+                <input
+                  className="input"
+                  autoFocus
+                  placeholder={`Add subtask under "${task.title}"…`}
+                  value={subtaskInput}
+                  onChange={(e) => setSubtaskInput(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className={`pill-tab ${subtaskForReview ? "active" : ""}`}
+                  title="Mark subtask as Review (needs confirmation)"
+                  onClick={() => setSubtaskForReview((v) => !v)}
+                >
+                  Confirm
+                </button>
+                <button type="submit" className="btn btn-primary">
+                  Add
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setSubtaskParentId(null)}
+                >
+                  Done
+                </button>
+              </form>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderTaskTree = (list: TodoTask[], showProjectBadge: boolean) =>
+    getRootTasksForList(list).map((task) =>
+      renderTaskNode(task, showProjectBadge, false, true, new Set()),
+    );
 
   const sidebarShortcut = store.platform === "darwin" ? "⌘\\" : "Ctrl+\\";
 
@@ -574,7 +682,7 @@ export function BoardApp() {
                 </div>
               ) : (
                 <div className="task-list">
-                  {timelineTasks.map((t) => renderTask(t, true))}
+                  {renderTaskTree(timelineTasks, true)}
                 </div>
               )}
             </div>
@@ -602,7 +710,7 @@ export function BoardApp() {
                   <div className="empty-state">No open daily tasks for this project.</div>
                 ) : (
                   <div className="task-list">
-                    {scopedDaily.map((t) => renderTask(t, false))}
+                    {renderTaskTree(scopedDaily, false)}
                   </div>
                 )}
 
@@ -612,7 +720,7 @@ export function BoardApp() {
                       <span>Done Today ({scopedDoneToday.length})</span>
                     </div>
                     <div className="task-list">
-                      {scopedDoneToday.map((t) => renderTask(t, false))}
+                      {renderTaskTree(scopedDoneToday, false)}
                     </div>
                   </>
                 )}
@@ -636,36 +744,13 @@ export function BoardApp() {
                   </button>
                 </form>
 
-                {sliceTarget && (
-                  <form className="quick-add-form" onSubmit={(e) => void handleSliceSubmit(e)}>
-                    <input
-                      className="input"
-                      autoFocus
-                      placeholder={`1-day slice for "${sliceTarget.title}"…`}
-                      value={sliceInput}
-                      onChange={(e) => setSliceInput(e.target.value)}
-                    />
-                    <button type="submit" className="btn btn-primary">
-                      + Today
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => setSliceTarget(null)}
-                    >
-                      Cancel
-                    </button>
-                  </form>
-                )}
-
                 {scopedLongTerm.length === 0 ? (
                   <div className="empty-state">
-                    No long-term goals yet. Add one above or slice a goal into today&apos;s daily
-                    tasks.
+                    No long-term goals yet. Add one above or add subtasks directly under any goal.
                   </div>
                 ) : (
                   <div className="task-list">
-                    {scopedLongTerm.map((t) => renderTask(t, false))}
+                    {renderTaskTree(scopedLongTerm, false)}
                   </div>
                 )}
               </section>
@@ -703,7 +788,7 @@ export function BoardApp() {
                 <div className="empty-state">All clear here!</div>
               ) : (
                 <div className="task-list">
-                  {scopedDaily.map((t) => renderTask(t, view.kind === "today"))}
+                  {renderTaskTree(scopedDaily, view.kind === "today")}
                 </div>
               )}
 
@@ -713,7 +798,7 @@ export function BoardApp() {
                     <span>Done Today ({scopedDoneToday.length})</span>
                   </div>
                   <div className="task-list">
-                    {scopedDoneToday.map((t) => renderTask(t, view.kind === "today"))}
+                    {renderTaskTree(scopedDoneToday, view.kind === "today")}
                   </div>
                 </>
               )}
@@ -725,7 +810,13 @@ export function BoardApp() {
       {selectedTask && (
         <TaskInspector
           task={selectedTask}
-          longTermCandidates={allLongTerm}
+          allTasks={allTasks}
+          onSelectTask={(id) => setSelectedTaskId(id)}
+          onAddSubtask={store.sliceTask}
+          onToggleDone={(t) =>
+            t.done ? void store.reopenTask(t.id) : void store.completeTask(t.id)
+          }
+          onStatusChange={handleStatusChange}
           onClose={() => setSelectedTaskId(null)}
           onSave={store.updateTask}
           onDelete={store.trashTask}

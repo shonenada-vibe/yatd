@@ -729,6 +729,86 @@ body.mode-board {
   color: var(--text-muted);
 }
 
+.task-node {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.subtask-group {
+  margin-left: 20px;
+  padding-left: 10px;
+  border-left: 2px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.task-row.subtask-row {
+  padding: 7px 9px;
+}
+
+.task-row.subtask-row .task-title {
+  font-size: 13px;
+}
+
+.subtask-toggle-btn {
+  padding: 2px;
+  margin-top: 1px;
+  flex-shrink: 0;
+}
+
+.subtask-inline-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.chip.needs-confirm {
+  background: var(--purple-soft);
+  color: var(--purple);
+}
+
+.inspector-subtasks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.inspector-subtask-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+}
+
+.inspector-subtask-title {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0;
+}
+
+.inspector-subtask-title:hover {
+  color: var(--accent);
+}
+
+.inspector-subtask-title.done {
+  text-decoration: line-through;
+  opacity: 0.65;
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;

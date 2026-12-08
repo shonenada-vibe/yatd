@@ -7,8 +7,11 @@ import { resolveAssetPath } from "../../main/assetPaths";
 import { createNdjsonParser, locateYatdBinary } from "../../main/daemon";
 import type { TodoTask } from "../types";
 import {
+  buildChildMap,
+  collectDescendantIds,
   computeChildProgress,
   getOverdueDailyTasks,
+  getRootTasksForList,
   rankDailyTasks,
   rankLongTermTasks,
 } from "./tasks";
@@ -87,7 +90,30 @@ describe("task ranking and progress helpers", () => {
     expect(rankedLt.map((t) => t.id)).toEqual(["lt-started", "lt-open"]);
 
     const progress = computeChildProgress([ltStarted, childDone, childOpen]);
-    expect(progress.get("lt-started")).toEqual({ done: 1, total: 2 });
+    expect(progress.get("lt-started")).toEqual({ done: 1, total: 2, needsReview: 0 });
+  });
+
+  it("tracks review/blocked subtask counts, nested roots, and cyclic descendants", () => {
+    const parent = makeTask({ id: "p1", title: "Parent" });
+    const subOpen = makeTask({ id: "s1", parentId: "p1", status: "Open" });
+    const subReview = makeTask({ id: "s2", parentId: "p1", status: "Review" });
+    const subDone = makeTask({ id: "s3", parentId: "p1", done: true, status: "Done" });
+    const orphanChild = makeTask({ id: "s4", parentId: "hidden-parent", status: "Review" });
+
+    const progress = computeChildProgress([parent, subOpen, subReview, subDone]);
+    expect(progress.get("p1")).toEqual({ done: 1, total: 3, needsReview: 1 });
+
+    const roots = getRootTasksForList([parent, subOpen, subReview, orphanChild]);
+    expect(roots.map((t) => t.id)).toEqual(["p1", "s4"]);
+
+    const childMap = buildChildMap([parent, subOpen, subReview, subDone]);
+    expect(childMap.get("p1")?.map((t) => t.id)).toEqual(["s2", "s1", "s3"]);
+
+    // Cycle safety in collectDescendantIds
+    const cyclicA = makeTask({ id: "a", parentId: "b" });
+    const cyclicB = makeTask({ id: "b", parentId: "a" });
+    const leaf = makeTask({ id: "c", parentId: "b" });
+    expect(collectDescendantIds("a", [cyclicA, cyclicB, leaf])).toEqual(new Set(["b", "c"]));
   });
 });
 

@@ -5,6 +5,7 @@ import type {
   ProjectKind,
   QuickAddPayload,
   StoreSnapshot,
+  SubtaskOptions,
   TaskChange,
   YatdBridge,
 } from "../renderer/types";
@@ -18,7 +19,8 @@ const api: YatdBridge = {
   completeTask: (taskId: string) => ipcRenderer.invoke("yatd:completeTask", taskId),
   reopenTask: (taskId: string) => ipcRenderer.invoke("yatd:reopenTask", taskId),
   startTask: (taskId: string) => ipcRenderer.invoke("yatd:startTask", taskId),
-  sliceTask: (parentId: string, title: string) => ipcRenderer.invoke("yatd:sliceTask", parentId, title),
+  sliceTask: (parentId: string, title: string, options?: SubtaskOptions) =>
+    ipcRenderer.invoke("yatd:sliceTask", parentId, title, options),
   carryOver: (taskId: string) => ipcRenderer.invoke("yatd:carryOver", taskId),
   trashTask: (taskId: string) => ipcRenderer.invoke("yatd:trashTask", taskId),
   authStatus: () => ipcRenderer.invoke("yatd:authStatus"),

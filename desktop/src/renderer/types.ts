@@ -103,6 +103,11 @@ export interface QuickAddPayload {
   defaultHorizon?: Horizon | null;
 }
 
+export interface SubtaskOptions {
+  status?: TaskStatus;
+  notes?: string;
+}
+
 export interface YatdBridge {
   snapshot: () => Promise<StoreSnapshot>;
   sync: (forceFull?: boolean) => Promise<StoreSnapshot>;
@@ -111,7 +116,11 @@ export interface YatdBridge {
   completeTask: (taskId: string) => Promise<StoreSnapshot>;
   reopenTask: (taskId: string) => Promise<StoreSnapshot>;
   startTask: (taskId: string) => Promise<StoreSnapshot>;
-  sliceTask: (parentId: string, title: string) => Promise<StoreSnapshot>;
+  sliceTask: (
+    parentId: string,
+    title: string,
+    options?: SubtaskOptions,
+  ) => Promise<StoreSnapshot>;
   carryOver: (taskId: string) => Promise<StoreSnapshot>;
   trashTask: (taskId: string) => Promise<StoreSnapshot>;
   authStatus: () => Promise<{ mode: AuthMode; snapshot: StoreSnapshot }>;

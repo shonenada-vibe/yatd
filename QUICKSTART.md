@@ -144,7 +144,7 @@ Add this block to each file (if a file already contains your own instructions, *
 Keep the user's shared YATD (Notion) task database synchronized via the `yatd` CLI whenever working on substantial, actionable tasks (feature work, bug fixes, refactors, multi-step operations). Skip trivial Q&A or read-only lookups. Refer to the `yatd` skill (`SKILL.md`) for full CLI details.
 
 - **Avoid duplicates:** Check open tasks first with `yatd ls --all --json`. Reuse a matching task ID if one already exists.
-- **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects bound git repos and falls back to `Global`/default), then mark it active with `yatd start <ID> --wait --json`. For subtasks of an existing milestone, use `yatd slice <PARENT_ID> "<title>" --wait --json`.
+- **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects bound git repos and falls back to `Global`/default), then mark it active with `yatd start <ID> --wait --json`. For subtasks (including items needing user confirmation), use `yatd sub <PARENT_ID> "<title>" --status review --note "<what to confirm>" --wait --json` (or `yatd sub <PARENT_ID> "<title>" --wait --json`).
 - **On blocked / review:** Update with `yatd status <ID> blocked --note "<reason>" --wait --json` or `yatd status <ID> review --note "<summary>" --wait --json`.
 - **On completion:** Once verified, mark the task complete with `yatd done <ID> --wait --json`.
 - **Sandbox execution:** `yatd` connects to the host daemon (`~/.yatd/ipc.sock`) and local YATD data dir (`~/Library/Application Support/yatd` on macOS). When running inside a sandboxed agent (Codex, Antigravity, etc.), execute `yatd` outside the sandbox (escalated/host permissions) so IPC and Notion sync succeed.
@@ -162,7 +162,7 @@ cat <<'EOF' >> ~/.gemini/GEMINI.md
 Keep the user's shared YATD (Notion) task database synchronized via the `yatd` CLI whenever working on substantial, actionable tasks (feature work, bug fixes, refactors, multi-step operations). Skip trivial Q&A or read-only lookups. Refer to the `yatd` skill (`SKILL.md`) for full CLI details.
 
 - **Avoid duplicates:** Check open tasks first with `yatd ls --all --json`. Reuse a matching task ID if one already exists.
-- **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects bound git repos and falls back to `Global`/default), then mark it active with `yatd start <ID> --wait --json`. For subtasks of an existing milestone, use `yatd slice <PARENT_ID> "<title>" --wait --json`.
+- **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects bound git repos and falls back to `Global`/default), then mark it active with `yatd start <ID> --wait --json`. For subtasks (including items needing user confirmation), use `yatd sub <PARENT_ID> "<title>" --status review --note "<what to confirm>" --wait --json` (or `yatd sub <PARENT_ID> "<title>" --wait --json`).
 - **On blocked / review:** Update with `yatd status <ID> blocked --note "<reason>" --wait --json` or `yatd status <ID> review --note "<summary>" --wait --json`.
 - **On completion:** Once verified, mark the task complete with `yatd done <ID> --wait --json`.
 - **Sandbox execution:** `yatd` connects to the host daemon (`~/.yatd/ipc.sock`) and local YATD data dir (`~/Library/Application Support/yatd` on macOS). When running inside a sandboxed agent (Codex, Antigravity, etc.), execute `yatd` outside the sandbox (escalated/host permissions) so IPC and Notion sync succeed.
@@ -188,6 +188,8 @@ prefix_rule(pattern=["yatd", "done"], decision="allow")
 prefix_rule(pattern=["yatd", "reopen"], decision="allow")
 prefix_rule(pattern=["yatd", "status"], decision="allow")
 prefix_rule(pattern=["yatd", "slice"], decision="allow")
+prefix_rule(pattern=["yatd", "sub"], decision="allow")
+prefix_rule(pattern=["yatd", "subtask"], decision="allow")
 prefix_rule(pattern=["yatd", "edit"], decision="allow")
 prefix_rule(pattern=["yatd", "note"], decision="allow")
 prefix_rule(pattern=["yatd", "carry-over"], decision="allow")
@@ -205,7 +207,9 @@ prefix_rule(pattern=["yatd", "config", "show"], decision="allow")
 yatd ls --all --json                                  # list all open tasks
 yatd add "Implement feature X !h" --wait --json       # add task (auto-detects bound repo or Global)
 yatd start <ID> --wait --json                         # mark Started & record start timestamp
-yatd slice <PARENT_ID> "Subtask title" --wait --json  # add 1-day child slice to a Long-term task
+yatd sub <PARENT_ID> "Subtask title" --wait --json    # add subtask under any parent task
+yatd sub <PARENT_ID> "Confirm X" --status review --note "Details" --wait --json
+yatd slice <PARENT_ID> "Subtask title" --wait --json  # alias of `sub`
 yatd status <ID> blocked --note "Reason" --wait --json
 yatd status <ID> review --note "Summary" --wait --json
 yatd done <ID> --wait --json                          # mark Done & record finish timestamp

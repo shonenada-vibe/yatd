@@ -34,7 +34,8 @@ enum Command {
     Ls(LsArgs),
     /// Quick-add a task (supports @10:00, ^14:30, !h, +lt, #g, #p, >ID, ?status)
     Add(AddArgs),
-    /// Slice a Long-term task into a 1-day Daily task for today
+    /// Create a subtask (1-day slice) under any parent task
+    #[command(visible_aliases = ["sub", "subtask"])]
     Slice(SliceArgs),
     /// Update task status (open, ready, started, blocked, review, done)
     Status(StatusArgs),
@@ -599,6 +600,9 @@ mod tests {
                 let seq = self.post_count.fetch_add(1, Ordering::SeqCst) + 1;
                 let id = format!("page-created-{seq}");
                 let props = body.unwrap().get("properties").cloned().unwrap();
+                let status_name = props["Status"]["select"]["name"].as_str().unwrap_or("Open");
+                let parent_rt = props.get("Parent ID").cloned().unwrap_or_else(|| json!({ "rich_text": [] }));
+                let notes_rt = props.get("Notes").cloned().unwrap_or_else(|| json!({ "rich_text": [] }));
                 let new_page = json!({
                     "object": "page",
                     "id": id,
@@ -609,7 +613,9 @@ mod tests {
                         "Name": { "title": [{ "plain_text": props["Name"]["title"][0]["text"]["content"].as_str().unwrap_or("New") }] },
                         "Done": { "checkbox": false },
                         "Horizon": { "select": { "name": "Daily" } },
-                        "Status": { "select": { "name": "Open" } }
+                        "Status": { "select": { "name": status_name } },
+                        "Parent ID": { "rich_text": parent_rt["rich_text"].as_array().cloned().unwrap_or_default().into_iter().map(|item| json!({ "plain_text": item["text"]["content"].as_str().unwrap_or("") })).collect::<Vec<_>>() },
+                        "Notes": { "rich_text": notes_rt["rich_text"].as_array().cloned().unwrap_or_default().into_iter().map(|item| json!({ "plain_text": item["text"]["content"].as_str().unwrap_or("") })).collect::<Vec<_>>() }
                     }
                 });
                 self.pages.lock().unwrap().push(new_page.clone());
@@ -823,6 +829,95 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn slice_task_creates_subtask_under_daily_parent_with_status_notes_and_quickadd() {
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let base = std::env::temp_dir().join(format!("yt-sub-{short_id}"));
+        let cfg_dir = base.join("cfg");
+        let dt_dir = base.join("dt");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        seed_store_with_project(&dt_dir);
+
+        let transport = std::sync::Arc::new(SlowMockTransport::new(5));
+        let hub = DaemonHub::new_with_transport(cfg_dir, dt_dir, transport.clone()).unwrap();
+
+        let (c1, s1) = tokio::io::duplex(8192);
+        let (r1, w1) = tokio::io::split(s1);
+        hub.spawn_client(r1, w1);
+        let (cr1, mut cw1) = tokio::io::split(c1);
+        let mut lines1 = BufReader::new(cr1).lines();
+
+        let mut parent = yatd_core::TodoTask::new_draft("Large requirement");
+        parent.project_id = Some("ds-1".into());
+        parent.horizon = yatd_core::Horizon::Daily;
+        let parent_id = match send_rpc(&mut cw1, &mut lines1, &RpcRequest::CreateTask { task: parent }).await {
+            RpcMessage::Ok { task: Some(t), .. } => t.id,
+            other => panic!("unexpected parent create: {other:?}"),
+        };
+
+        let sub1 = send_rpc(
+            &mut cw1,
+            &mut lines1,
+            &RpcRequest::SliceTask {
+                parent_id: parent_id.clone(),
+                title: "Confirm API schema".into(),
+                status: Some(yatd_core::TaskStatus::Review),
+                notes: Some("Confirm field names".into()),
+            },
+        )
+        .await;
+        match sub1 {
+            RpcMessage::Ok { task: Some(t), .. } => {
+                assert_eq!(t.title, "Confirm API schema");
+                assert_eq!(t.status, yatd_core::TaskStatus::Review);
+                assert_eq!(t.notes.as_deref(), Some("Confirm field names"));
+                assert_eq!(t.parent_id.as_deref(), Some(parent_id.as_str()));
+            }
+            other => panic!("unexpected sub1 response: {other:?}"),
+        }
+
+        let sub2 = send_rpc(
+            &mut cw1,
+            &mut lines1,
+            &RpcRequest::SliceTask {
+                parent_id: parent_id.clone(),
+                title: "Verify edge cases ?review !h".into(),
+                status: None,
+                notes: None,
+            },
+        )
+        .await;
+        match sub2 {
+            RpcMessage::Ok { task: Some(t), .. } => {
+                assert_eq!(t.title, "Verify edge cases");
+                assert_eq!(t.status, yatd_core::TaskStatus::Review);
+                assert_eq!(t.priority, Some(yatd_core::Priority::High));
+                assert_eq!(t.parent_id.as_deref(), Some(parent_id.as_str()));
+            }
+            other => panic!("unexpected sub2 response: {other:?}"),
+        }
+
+        let flush_resp = send_rpc(&mut cw1, &mut lines1, &RpcRequest::Flush).await;
+        match flush_resp {
+            RpcMessage::Ok {
+                snapshot: Some(s), ..
+            } => {
+                assert_eq!(s.pending_count, 0);
+                assert_eq!(s.open.len(), 3);
+                let real_parent = s.open.iter().find(|t| t.title == "Large requirement").unwrap();
+                let children: Vec<_> = s
+                    .open
+                    .iter()
+                    .filter(|t| t.parent_id.as_deref() == Some(real_parent.id.as_str()))
+                    .collect();
+                assert_eq!(children.len(), 2);
+            }
+            other => panic!("unexpected flush response: {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

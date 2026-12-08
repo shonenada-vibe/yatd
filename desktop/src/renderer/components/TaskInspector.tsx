@@ -1,16 +1,29 @@
-import { useEffect, useState } from "react";
-import { ExternalLink, Trash2, X } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { CheckCircle2, Circle, ExternalLink, Trash2, X } from "lucide-react";
 
 import {
+  collectDescendantIds,
   displayTaskId,
   formatDateInputValue,
   formatTimeInputValue,
+  statusCycleNext,
 } from "../lib/tasks";
-import type { Horizon, Priority, TaskChange, TaskStatus, TodoTask } from "../types";
+import type {
+  Horizon,
+  Priority,
+  SubtaskOptions,
+  TaskChange,
+  TaskStatus,
+  TodoTask,
+} from "../types";
 
 interface TaskInspectorProps {
   task: TodoTask;
-  longTermCandidates: TodoTask[];
+  allTasks: TodoTask[];
+  onSelectTask: (id: string) => void;
+  onAddSubtask: (parentId: string, title: string, options?: SubtaskOptions) => Promise<void>;
+  onToggleDone: (task: TodoTask) => void;
+  onStatusChange: (task: TodoTask, next: TaskStatus) => void;
   onClose: () => void;
   onSave: (taskId: string, changes: TaskChange[]) => Promise<void>;
   onDelete: (taskId: string) => Promise<void>;
@@ -20,7 +33,11 @@ const STATUSES: TaskStatus[] = ["Open", "Ready", "Started", "Blocked", "Review",
 
 export function TaskInspector({
   task,
-  longTermCandidates,
+  allTasks,
+  onSelectTask,
+  onAddSubtask,
+  onToggleDone,
+  onStatusChange,
   onClose,
   onSave,
   onDelete,
@@ -33,6 +50,9 @@ export function TaskInspector({
   const [plannedTime, setPlannedTime] = useState<string>(formatTimeInputValue(task.plannedStart));
   const [parentId, setParentId] = useState<string>(task.parentId ?? "");
   const [notes, setNotes] = useState<string>(task.notes ?? "");
+  const [newSubtaskTitle, setNewSubtaskTitle] = useState("");
+  const [newSubtaskReview, setNewSubtaskReview] = useState(false);
+  const [addingSubtask, setAddingSubtask] = useState(false);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -44,7 +64,42 @@ export function TaskInspector({
     setPlannedTime(formatTimeInputValue(task.plannedStart));
     setParentId(task.parentId ?? "");
     setNotes(task.notes ?? "");
+    setNewSubtaskTitle("");
+    setNewSubtaskReview(false);
   }, [task]);
+
+  const parentCandidates = useMemo(() => {
+    const blocked = collectDescendantIds(task.id, allTasks);
+    blocked.add(task.id);
+    return allTasks.filter(
+      (c) =>
+        !c.done &&
+        !blocked.has(c.id) &&
+        (!task.projectId || !c.projectId || c.projectId === task.projectId),
+    );
+  }, [allTasks, task.id, task.projectId]);
+
+  const subtasks = useMemo(
+    () => allTasks.filter((t) => t.parentId === task.id),
+    [allTasks, task.id],
+  );
+
+  const handleAddSubtask = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newSubtaskTitle.trim();
+    if (!trimmed) return;
+    setAddingSubtask(true);
+    try {
+      await onAddSubtask(
+        task.id,
+        trimmed,
+        newSubtaskReview ? { status: "Review" } : undefined,
+      );
+      setNewSubtaskTitle("");
+    } finally {
+      setAddingSubtask(false);
+    }
+  };
 
   const handleSave = async () => {
     setSaving(true);
@@ -201,29 +256,87 @@ export function TaskInspector({
           </div>
 
           <div className="field-group">
-            <label className="field-label">Parent Long-term Task</label>
+            <label className="field-label">Parent Task</label>
             <select
               className="input"
               value={parentId}
               onChange={(e) => setParentId(e.target.value)}
             >
               <option value="">None</option>
-              {longTermCandidates
-                .filter((c) => c.id !== task.id)
-                .map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {displayTaskId(c)} · {c.title}
-                  </option>
-                ))}
+              {parentCandidates.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {displayTaskId(c)} · {c.title}
+                </option>
+              ))}
             </select>
           </div>
+        </div>
+
+        <div className="field-group">
+          <label className="field-label">Subtasks ({subtasks.length})</label>
+          {subtasks.length > 0 && (
+            <div className="inspector-subtasks">
+              {subtasks.map((sub) => (
+                <div key={sub.id} className="inspector-subtask-row">
+                  <button
+                    type="button"
+                    className={`task-check ${sub.done ? "done" : ""}`}
+                    title={sub.done ? "Reopen subtask" : "Complete subtask"}
+                    onClick={() => onToggleDone(sub)}
+                  >
+                    {sub.done ? <CheckCircle2 size={15} /> : <Circle size={15} />}
+                  </button>
+                  <button
+                    type="button"
+                    className={`inspector-subtask-title ${sub.done ? "done" : ""}`}
+                    title={sub.title}
+                    onClick={() => onSelectTask(sub.id)}
+                  >
+                    {displayTaskId(sub)} · {sub.title}
+                  </button>
+                  <button
+                    type="button"
+                    className={`chip clickable status-${sub.status}`}
+                    title="Click to cycle status"
+                    onClick={() => onStatusChange(sub, statusCycleNext(sub.status))}
+                  >
+                    {sub.status}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          <form className="subtask-inline-form" onSubmit={(e) => void handleAddSubtask(e)}>
+            <input
+              className="input"
+              placeholder="Add subtask…"
+              value={newSubtaskTitle}
+              disabled={addingSubtask}
+              onChange={(e) => setNewSubtaskTitle(e.target.value)}
+            />
+            <button
+              type="button"
+              className={`pill-tab ${newSubtaskReview ? "active" : ""}`}
+              title="Mark subtask as Review (needs confirmation)"
+              onClick={() => setNewSubtaskReview((v) => !v)}
+            >
+              Confirm
+            </button>
+            <button
+              type="submit"
+              className="btn"
+              disabled={addingSubtask || !newSubtaskTitle.trim()}
+            >
+              Add
+            </button>
+          </form>
         </div>
 
         <div className="field-group">
           <label className="field-label">Notes / Block Reason</label>
           <textarea
             className="input"
-            rows={5}
+            rows={4}
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
             placeholder="Context, links, or what's blocking this task…"

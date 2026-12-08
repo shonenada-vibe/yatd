@@ -52,6 +52,10 @@ pub enum RpcRequest {
     SliceTask {
         parent_id: String,
         title: String,
+        #[serde(default)]
+        status: Option<TaskStatus>,
+        #[serde(default)]
+        notes: Option<String>,
     },
     CarryOver {
         task_id: String,
@@ -801,7 +805,12 @@ async fn dispatch_request(
                 message: None,
             }
         }
-        RpcRequest::SliceTask { parent_id, title } => {
+        RpcRequest::SliceTask {
+            parent_id,
+            title,
+            status,
+            notes,
+        } => {
             let created = {
                 let mut guard = state.lock().await;
                 let resolved_pid = guard.resolve_id(&parent_id);
@@ -812,7 +821,22 @@ async fn dispatch_request(
                 };
                 let day_start = guard.store.snapshot.settings.day_start_hour.unwrap_or(4);
                 let today = Planner::new(day_start).today_date(Utc::now());
-                let draft = SyncEngine::build_slice_draft(&parent, &title, today);
+                let mut draft = QuickAdd::parse(&title, today, &guard.store.snapshot.settings.projects)
+                    .unwrap_or_else(|| SyncEngine::build_slice_draft(&parent, title.trim(), today));
+                if draft.project_id.is_none() {
+                    draft.project_id = parent.project_id.clone();
+                }
+                if draft.priority.is_none() {
+                    draft.priority = parent.priority;
+                }
+                draft.parent_id = Some(parent.id.clone());
+                if let Some(st) = status {
+                    draft.status = st;
+                    draft.done = st == TaskStatus::Done;
+                }
+                if let Some(note_text) = notes.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    draft.notes = Some(note_text.to_string());
+                }
                 let created = guard.store.enqueue_create(draft);
                 let _ = tx.send(guard.store.snapshot.clone());
                 created

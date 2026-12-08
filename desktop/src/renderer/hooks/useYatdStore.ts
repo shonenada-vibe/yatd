@@ -6,6 +6,7 @@ import type {
   ProjectKind,
   QuickAddPayload,
   StoreSnapshot,
+  SubtaskOptions,
   TaskChange,
 } from "../types";
 
@@ -139,8 +140,8 @@ export function useYatdStore() {
   );
 
   const sliceTask = useCallback(
-    async (parentId: string, title: string) => {
-      const snap = await runAction(() => window.yatd.sliceTask(parentId, title));
+    async (parentId: string, title: string, options?: SubtaskOptions) => {
+      const snap = await runAction(() => window.yatd.sliceTask(parentId, title, options));
       if (snap) setSnapshot(snap);
     },
     [runAction],

@@ -23,7 +23,8 @@ yatd auth status
 When acting as an autonomous coding or task agent on substantial, actionable work (feature implementation, bug fixes, refactors, research deliverables, multi-step operations), keep YATD synchronized automatically. Skip trivial Q&A, pure explanations, or read-only lookups.
 
 - **Avoid duplicates:** Check open tasks first with `yatd ls --all --json` (or `yatd ls --json`) and reuse an existing matching task ID instead of creating a duplicate.
-- **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects a bound git repo project and gracefully falls back to `Global`/default if unbound; do not pass `-p .` unless the repo is known to be bound). When starting execution, run `yatd start <ID> --wait --json` to set status `Started` and record the `Started` timestamp. For subtasks of an existing Long-term milestone, use `yatd slice <PARENT_ID> "<title>" --wait --json`.
+- **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects a bound git repo project and gracefully falls back to `Global`/default if unbound; do not pass `-p .` unless the repo is known to be bound). When starting execution, run `yatd start <ID> --wait --json` to set status `Started` and record the `Started` timestamp.
+- **On subtasks & confirmation items:** When working on a large requirement that spawns subtasks or items needing user confirmation, create subtasks under the parent task with `yatd sub <PARENT_ID> "<title>" --wait --json` (or `yatd sub <PARENT_ID> "<title>" --status review --note "<what to confirm>" --wait --json` to surface it in **Needs Me**). Both `sub` and `subtask` alias `slice` and work on any Daily or Long-term parent.
 - **On blocked / review:** Update status with `yatd status <ID> blocked --note "<reason>" --wait --json` or `yatd status <ID> review --note "<summary>" --wait --json`.
 - **On completion:** Once verified and done, run `yatd done <ID> --wait --json` to mark the task `Done` and record `Finished` in Notion.
 - **Sandbox execution:** `yatd` connects to the host daemon (`~/.yatd/ipc.sock`) and local YATD data dir (`~/Library/Application Support/yatd` on macOS). When running inside a sandboxed agent (Codex, Antigravity, etc.), execute `yatd` outside the sandbox (escalated/host permissions) so IPC and Notion sync succeed.
@@ -57,7 +58,9 @@ yatd add "Ship v2 milestone" --long-term --due 2026-12-20 --wait --json
 yatd add "Renew domain" -g --wait --json                    # Global list
 yatd add "Buy coffee beans" -P --wait --json                # Personal list
 yatd add "Write migration" -p backend --notes "Add index" --wait --json
-yatd slice <PARENT_ID> "Write token tests" --wait --json    # 1-day child slice for Today
+yatd sub <PARENT_ID> "Write token tests" --wait --json      # 1-day subtask under any parent
+yatd sub <PARENT_ID> "Confirm API fields" --status review --note "Check payload" --wait --json
+yatd slice <PARENT_ID> "Write token tests" --wait --json    # alias of `sub`
 ```
 
 Supported quick-add tokens inside the title string:

@@ -7,6 +7,7 @@ import type {
   ProjectKind,
   QuickAddPayload,
   StoreSnapshot,
+  SubtaskOptions,
   TaskChange,
 } from "../renderer/types";
 import { YatdDaemonClient } from "./daemon";
@@ -148,16 +149,21 @@ function registerIpcHandlers(): void {
     return resp.snapshot ?? latestSnapshot;
   });
 
-  ipcMain.handle("yatd:sliceTask", async (_event, parentId: string, title: string) => {
-    await daemon.ensureRunning();
-    const resp = await daemon.request({
-      method: "slice_task",
-      parent_id: parentId,
-      title,
-    });
-    if (resp.snapshot) broadcastSnapshot(resp.snapshot);
-    return resp.snapshot ?? latestSnapshot;
-  });
+  ipcMain.handle(
+    "yatd:sliceTask",
+    async (_event, parentId: string, title: string, options?: SubtaskOptions) => {
+      await daemon.ensureRunning();
+      const resp = await daemon.request({
+        method: "slice_task",
+        parent_id: parentId,
+        title,
+        status: options?.status ?? null,
+        notes: options?.notes ?? null,
+      });
+      if (resp.snapshot) broadcastSnapshot(resp.snapshot);
+      return resp.snapshot ?? latestSnapshot;
+    },
+  );
 
   ipcMain.handle("yatd:carryOver", async (_event, taskId: string) => {
     await daemon.ensureRunning();

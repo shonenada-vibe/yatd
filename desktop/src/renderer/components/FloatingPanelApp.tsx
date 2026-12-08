@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Maximize2, Pin, PinOff, RefreshCw } from "lucide-react";
 
 import { useYatdStore } from "../hooks/useYatdStore";
-import { rankDailyTasks } from "../lib/tasks";
+import { computeChildProgress, rankDailyTasks } from "../lib/tasks";
 import type { Project, TaskStatus, TodoTask } from "../types";
 import { TaskRow } from "./TaskRow";
 
@@ -16,12 +16,23 @@ export function FloatingPanelApp() {
   const projects = snapshot?.settings.projects ?? [];
   const dayStartHour = snapshot?.settings.dayStartHour ?? 4;
   const openTasks = snapshot?.open ?? [];
+  const allTasks = useMemo(
+    () => [...openTasks, ...(snapshot?.doneToday ?? [])],
+    [openTasks, snapshot?.doneToday],
+  );
 
   const projectMap = useMemo(() => {
     const map = new Map<string, Project>();
     for (const p of projects) map.set(p.dataSourceID, p);
     return map;
   }, [projects]);
+
+  const progressMap = useMemo(() => computeChildProgress(allTasks), [allTasks]);
+  const taskMap = useMemo(() => {
+    const map = new Map<string, TodoTask>();
+    for (const t of allTasks) map.set(t.id, t);
+    return map;
+  }, [allTasks]);
 
   const tasks = useMemo(() => {
     const ranked = rankDailyTasks(openTasks, new Date(), dayStartHour);
@@ -120,6 +131,8 @@ export function FloatingPanelApp() {
               task={t}
               compact
               project={t.projectId ? projectMap.get(t.projectId) : undefined}
+              progress={progressMap.get(t.id)}
+              parentTask={t.parentId ? taskMap.get(t.parentId) : undefined}
               showProjectBadge={scope === "today" || scope === "reminders"}
               dayStartHour={dayStartHour}
               onToggleDone={() =>

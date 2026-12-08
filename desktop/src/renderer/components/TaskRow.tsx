@@ -1,7 +1,16 @@
-import { CheckCircle2, Circle, ExternalLink, Play, Scissors } from "lucide-react";
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Circle,
+  ExternalLink,
+  ListPlus,
+  Play,
+} from "lucide-react";
 
 import {
   Bucket,
+  ChildProgress,
   displayTaskId,
   formatShortTime,
   statusCycleNext,
@@ -12,7 +21,12 @@ import type { Project, TaskStatus, TodoTask } from "../types";
 interface TaskRowProps {
   task: TodoTask;
   project?: Project;
-  progress?: { done: number; total: number };
+  progress?: ChildProgress;
+  parentTask?: TodoTask;
+  isSubtask?: boolean;
+  hasChildren?: boolean;
+  expanded?: boolean;
+  onToggleExpand?: () => void;
   showProjectBadge?: boolean;
   selected?: boolean;
   compact?: boolean;
@@ -21,13 +35,18 @@ interface TaskRowProps {
   onToggleDone: () => void;
   onStart: () => void;
   onStatusChange: (status: TaskStatus) => void;
-  onSlice?: (title: string) => void;
+  onAddSubtask?: () => void;
 }
 
 export function TaskRow({
   task,
   project,
   progress,
+  parentTask,
+  isSubtask,
+  hasChildren,
+  expanded,
+  onToggleExpand,
   showProjectBadge,
   selected,
   compact,
@@ -36,7 +55,7 @@ export function TaskRow({
   onToggleDone,
   onStart,
   onStatusChange,
-  onSlice,
+  onAddSubtask,
 }: TaskRowProps) {
   const bucket = taskBucket(task, new Date(), dayStartHour);
   const canStart = !task.done && task.repeat == null && !task.startedAt;
@@ -45,9 +64,23 @@ export function TaskRow({
 
   return (
     <div
-      className={`task-row ${task.done ? "done" : ""} ${selected ? "selected" : ""}`}
+      className={`task-row ${isSubtask ? "subtask-row" : ""} ${task.done ? "done" : ""} ${selected ? "selected" : ""}`}
       onClick={onSelect}
     >
+      {hasChildren && onToggleExpand && (
+        <button
+          type="button"
+          className="icon-btn subtask-toggle-btn"
+          title={expanded ? "Collapse subtasks" : "Expand subtasks"}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleExpand();
+          }}
+        >
+          {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        </button>
+      )}
+
       <button
         type="button"
         className={`task-check ${task.done ? "done" : priClass}`}
@@ -81,6 +114,15 @@ export function TaskRow({
 
           {showProjectBadge && project && <span className="chip">{project.name}</span>}
 
+          {parentTask && (
+            <span className="chip" title={parentTask.title}>
+              ↳ {displayTaskId(parentTask)} ·{" "}
+              {parentTask.title.length > 24
+                ? `${parentTask.title.slice(0, 23)}…`
+                : parentTask.title}
+            </span>
+          )}
+
           {bucket === Bucket.Overdue && <span className="chip overdue">Overdue</span>}
 
           {task.date?.hasTime && (
@@ -100,8 +142,12 @@ export function TaskRow({
 
           {progress && (
             <span className="chip">
-              {progress.done}/{progress.total} daily
+              {progress.done}/{progress.total} subtasks
             </span>
+          )}
+
+          {progress && progress.needsReview > 0 && (
+            <span className="chip needs-confirm">{progress.needsReview} to confirm</span>
           )}
         </div>
 
@@ -122,17 +168,17 @@ export function TaskRow({
       </div>
 
       <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
-        {onSlice && !task.done && task.horizon === "Long-term" && (
+        {onAddSubtask && !task.done && (
           <button
             type="button"
             className="icon-btn"
-            title="Plan a 1-day slice for Today"
+            title="Add subtask"
             onClick={(e) => {
               e.stopPropagation();
-              onSlice(task.title);
+              onAddSubtask();
             }}
           >
-            <Scissors size={14} />
+            <ListPlus size={14} />
           </button>
         )}
 

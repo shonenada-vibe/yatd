@@ -114,10 +114,16 @@ pub struct AddArgs {
 
 #[derive(Args, Debug)]
 pub struct SliceArgs {
-    /// Parent Long-term task ID (short ID or UUID prefix)
+    /// Parent task ID (short ID or UUID prefix)
     pub parent_id: String,
-    /// Title of today's 1-day task
+    /// Title of the subtask (supports @10:00, ^14:30, !h, ?review)
     pub title: Vec<String>,
+    /// Initial status: open, ready, started, blocked, review, done
+    #[arg(short, long)]
+    pub status: Option<String>,
+    /// Optional notes / confirmation details
+    #[arg(short, long)]
+    pub note: Option<String>,
     /// Flush change to Notion before exiting (also enabled by YATD_WAIT=1)
     #[arg(short, long)]
     pub wait: bool,
@@ -356,6 +362,10 @@ pub async fn cmd_ls(args: LsArgs) -> Result<()> {
         snapshot.open.clone()
     };
 
+    let all_display_ids: HashMap<String, String> = all_tasks
+        .iter()
+        .map(|t| (t.id.clone(), t.display_id()))
+        .collect();
     let progress = planner.child_progress(&all_tasks);
     let scoped: Vec<TodoTask> = all_tasks
         .into_iter()
@@ -437,7 +447,17 @@ pub async fn cmd_ls(args: LsArgs) -> Result<()> {
         return Ok(());
     }
 
-    for t in ordered {
+    let ordered_ids: HashSet<&str> = ordered.iter().map(|t| t.id.as_str()).collect();
+    let mut children_by_parent: HashMap<&str, Vec<&TodoTask>> = HashMap::new();
+    for t in &ordered {
+        if let Some(ref pid) = t.parent_id {
+            if pid != &t.id && ordered_ids.contains(pid.as_str()) {
+                children_by_parent.entry(pid.as_str()).or_default().push(*t);
+            }
+        }
+    }
+
+    let print_row = |t: &TodoTask, indent: &str, parent_tag: &str| {
         let proj = t
             .project_id
             .as_deref()
@@ -461,12 +481,37 @@ pub async fn cmd_ls(args: LsArgs) -> Result<()> {
             .unwrap_or_default();
         let mark = if t.done { "✓" } else { "○" };
         println!(
-            "{mark} {:<8} [{hz}] {:<7} {pri} {:<12} {}{prog}",
+            "{indent}{mark} {:<8} [{hz}] {:<7} {pri} {:<12} {}{prog}{parent_tag}",
             t.display_id(),
             t.status.as_str(),
             proj,
             t.title
         );
+    };
+
+    let mut printed: HashSet<&str> = HashSet::new();
+    for t in &ordered {
+        let has_visible_parent = t
+            .parent_id
+            .as_deref()
+            .is_some_and(|pid| pid != t.id && ordered_ids.contains(pid));
+        if has_visible_parent || !printed.insert(t.id.as_str()) {
+            continue;
+        }
+        let parent_tag = t
+            .parent_id
+            .as_deref()
+            .and_then(|pid| all_display_ids.get(pid))
+            .map(|sid| format!(" [↳ {sid}]"))
+            .unwrap_or_default();
+        print_row(t, "", &parent_tag);
+        if let Some(children) = children_by_parent.get(t.id.as_str()) {
+            for child in children {
+                if printed.insert(child.id.as_str()) {
+                    print_row(child, "  └─ ", "");
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -653,14 +698,24 @@ pub async fn cmd_add(args: AddArgs) -> Result<()> {
 pub async fn cmd_slice(args: SliceArgs) -> Result<()> {
     let title = args.title.join(" ");
     if title.trim().is_empty() {
-        return Err(anyhow!("Provide a title for the daily slice"));
+        return Err(anyhow!("Provide a title for the subtask"));
     }
+    let status = match args.status {
+        Some(ref raw) => Some(TaskStatus::from_str_opt(raw).ok_or_else(|| {
+            anyhow!(
+                "Invalid status `{raw}` (expected open|ready|started|blocked|review|done)"
+            )
+        })?),
+        None => None,
+    };
     let client = DaemonClient::default_dir();
     client.ensure_running().await?;
     match client
         .request(&RpcRequest::SliceTask {
             parent_id: args.parent_id,
             title,
+            status,
+            notes: args.note,
         })
         .await?
     {

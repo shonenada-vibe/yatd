@@ -808,6 +808,8 @@ async fn submit_input(
                 RpcRequest::SliceTask {
                     parent_id,
                     title: text,
+                    status: None,
+                    notes: None,
                 },
                 client,
             )
@@ -885,7 +887,9 @@ async fn send_rpc(app: &mut AppState, req: RpcRequest, client: Option<&DaemonCli
                     store.enqueue_update(&t.id, changes);
                 }
             }
-            RpcRequest::SliceTask { parent_id, title } => {
+            RpcRequest::SliceTask {
+                parent_id, title, ..
+            } => {
                 if let Some(parent) = store.find_task_by_ref(&parent_id) {
                     let today = Planner::new(4).today_date(Utc::now());
                     let draft = yatd_core::SyncEngine::build_slice_draft(&parent, &title, today);

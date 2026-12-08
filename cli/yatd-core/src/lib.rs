@@ -432,6 +432,27 @@ exit 1
     }
 
     #[test]
+    fn load_readonly_does_not_create_missing_dir_and_reads_existing_cache() {
+        let base = std::env::temp_dir().join(format!("yatd-ro-test-{}", Uuid::new_v4()));
+        let missing = base.join("missing");
+        let empty = LocalStore::load_readonly(&missing).unwrap();
+        assert!(!missing.exists());
+        assert!(empty.snapshot.open.is_empty());
+
+        let mut writable = LocalStore::load(&missing).unwrap();
+        let mut task = TodoTask::new_draft("Cached task");
+        task.id = "cached-1".into();
+        writable.snapshot.open.push(task);
+        writable.save().unwrap();
+
+        let reloaded = LocalStore::load_readonly(&missing).unwrap();
+        assert_eq!(reloaded.snapshot.open.len(), 1);
+        assert_eq!(reloaded.snapshot.open[0].title, "Cached task");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn priority_from_str_loose_and_masked_token() {
         assert_eq!(Priority::from_str_loose("h"), Some(Priority::High));
         assert_eq!(Priority::from_str_loose("HIGH"), Some(Priority::High));

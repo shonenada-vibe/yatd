@@ -316,7 +316,7 @@ pub async fn get_snapshot_with_sync(no_daemon: bool, sync_first: bool) -> Result
             }
         }
     }
-    Ok(LocalStore::load(&data_dir())?.snapshot)
+    Ok(LocalStore::load_readonly(&data_dir())?.snapshot)
 }
 
 async fn maybe_flush_after_write(client: &DaemonClient, wait: bool) -> Result<()> {

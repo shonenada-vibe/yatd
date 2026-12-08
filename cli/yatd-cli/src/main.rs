@@ -488,4 +488,20 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn is_permission_denied_detects_wrapped_io_permission_errors() {
+        let perm = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Operation not permitted",
+        ))
+        .context("Connecting to /Users/test/.yatd/ipc.sock");
+        assert!(crate::ipc::is_permission_denied(&perm));
+
+        let not_found = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "No such file or directory",
+        ));
+        assert!(!crate::ipc::is_permission_denied(&not_found));
+    }
 }

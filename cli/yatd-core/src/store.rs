@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -66,21 +66,88 @@ pub struct LocalStore {
     pub queue: Vec<QueuedMutation>,
 }
 
+fn permission_denied_dir_error(data_dir: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Permission denied accessing YATD data directory {} (if running inside a sandboxed agent, run yatd outside the sandbox)",
+        data_dir.display()
+    )
+}
+
+fn ensure_data_dir(data_dir: &Path) -> Result<()> {
+    match fs::metadata(data_dir) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                Ok(())
+            } else {
+                anyhow::bail!("{} exists and is not a directory", data_dir.display());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match fs::create_dir_all(data_dir) {
+            Ok(()) => Ok(()),
+            Err(create_err)
+                if matches!(
+                    create_err.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
+                ) =>
+            {
+                Err(permission_denied_dir_error(data_dir))
+            }
+            Err(create_err) => Err(create_err).with_context(|| {
+                format!("Creating YATD data directory {}", data_dir.display())
+            }),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(permission_denied_dir_error(data_dir))
+        }
+        Err(e) => Err(e).with_context(|| {
+            format!("Accessing YATD data directory {}", data_dir.display())
+        }),
+    }
+}
+
 impl LocalStore {
     pub fn load(data_dir: &Path) -> Result<Self> {
-        fs::create_dir_all(data_dir)?;
+        ensure_data_dir(data_dir)?;
+        Self::read_from_dir(data_dir)
+    }
+
+    pub fn load_readonly(data_dir: &Path) -> Result<Self> {
+        match fs::metadata(data_dir) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    anyhow::bail!("{} exists and is not a directory", data_dir.display());
+                }
+                Self::read_from_dir(data_dir)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                data_dir: data_dir.to_path_buf(),
+                snapshot: StoreSnapshot::default(),
+                queue: Vec::new(),
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                Err(permission_denied_dir_error(data_dir))
+            }
+            Err(e) => Err(e).with_context(|| {
+                format!("Accessing YATD data directory {}", data_dir.display())
+            }),
+        }
+    }
+
+    fn read_from_dir(data_dir: &Path) -> Result<Self> {
         let cache_path = data_dir.join("cache.json");
         let queue_path = data_dir.join("queue.json");
 
         let snapshot: StoreSnapshot = if cache_path.exists() {
-            let raw = fs::read_to_string(&cache_path)?;
+            let raw = fs::read_to_string(&cache_path)
+                .with_context(|| format!("Reading {}", cache_path.display()))?;
             serde_json::from_str(&raw).unwrap_or_default()
         } else {
             StoreSnapshot::default()
         };
 
         let mut queue: Vec<QueuedMutation> = if queue_path.exists() {
-            let raw = fs::read_to_string(&queue_path)?;
+            let raw = fs::read_to_string(&queue_path)
+                .with_context(|| format!("Reading {}", queue_path.display()))?;
             serde_json::from_str(&raw).unwrap_or_default()
         } else {
             Vec::new()

@@ -26,6 +26,7 @@ When acting as an autonomous coding or task agent on substantial, actionable wor
 - **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects a bound git repo project and gracefully falls back to `Global`/default if unbound; do not pass `-p .` unless the repo is known to be bound). When starting execution, run `yatd start <ID> --wait --json` to set status `Started` and record the `Started` timestamp. For subtasks of an existing Long-term milestone, use `yatd slice <PARENT_ID> "<title>" --wait --json`.
 - **On blocked / review:** Update status with `yatd status <ID> blocked --note "<reason>" --wait --json` or `yatd status <ID> review --note "<summary>" --wait --json`.
 - **On completion:** Once verified and done, run `yatd done <ID> --wait --json` to mark the task `Done` and record `Finished` in Notion.
+- **Sandbox execution:** `yatd` connects to the host daemon (`~/.yatd/ipc.sock`) and local YATD data dir (`~/Library/Application Support/yatd` on macOS). When running inside a sandboxed agent (Codex, Antigravity, etc.), execute `yatd` outside the sandbox (escalated/host permissions) so IPC and Notion sync succeed.
 - **Fail gracefully:** If `yatd` is unavailable, unauthenticated, or offline, warn briefly and continue the user's work without blocking.
 
 ## 2. Reading Tasks

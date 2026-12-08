@@ -405,13 +405,13 @@ pub async fn run_tui(args: TuiArgs) -> Result<()> {
                 Ok(RpcMessage::Ok {
                     snapshot: Some(s), ..
                 }) => s,
-                _ => LocalStore::load(&data_dir())?.snapshot,
+                _ => LocalStore::load_readonly(&data_dir())?.snapshot,
             }
         } else {
-            LocalStore::load(&data_dir())?.snapshot
+            LocalStore::load_readonly(&data_dir())?.snapshot
         }
     } else {
-        LocalStore::load(&data_dir())?.snapshot
+        LocalStore::load_readonly(&data_dir())?.snapshot
     };
 
     let mut sub_rx = if let Some(ref c) = client {

@@ -1124,6 +1124,14 @@ async fn send_msg<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, msg: &RpcMes
     Ok(())
 }
 
+pub fn is_permission_denied(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::PermissionDenied)
+    })
+}
+
 pub struct DaemonClient {
     rt_dir: PathBuf,
 }
@@ -1132,6 +1140,17 @@ impl DaemonClient {
     pub fn default_dir() -> Self {
         Self {
             rt_dir: runtime_dir(),
+        }
+    }
+
+    pub fn endpoint_display(&self) -> PathBuf {
+        #[cfg(unix)]
+        {
+            socket_path(&self.rt_dir)
+        }
+        #[cfg(windows)]
+        {
+            addr_file_path(&self.rt_dir)
         }
     }
 
@@ -1233,8 +1252,15 @@ impl DaemonClient {
 
     /// Ensures the local daemon is running (spawning `yatd daemon` detached if needed).
     pub async fn ensure_running(&self) -> Result<()> {
-        if self.request(&RpcRequest::Ping).await.is_ok() {
-            return Ok(());
+        match self.request(&RpcRequest::Ping).await {
+            Ok(_) => return Ok(()),
+            Err(err) if is_permission_denied(&err) => {
+                return Err(anyhow!(
+                    "Permission denied connecting to yatd daemon at {} (if running inside a sandboxed agent, run yatd outside the sandbox)",
+                    self.endpoint_display().display()
+                ));
+            }
+            Err(_) => {}
         }
         let exe = std::env::current_exe().context("Locating current yatd binary")?;
         Command::new(exe)

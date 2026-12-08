@@ -145,6 +145,7 @@ Keep the user's shared YATD (Notion) task database synchronized via the `yatd` C
 - **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects bound git repos and falls back to `Global`/default), then mark it active with `yatd start <ID> --wait --json`. For subtasks of an existing milestone, use `yatd slice <PARENT_ID> "<title>" --wait --json`.
 - **On blocked / review:** Update with `yatd status <ID> blocked --note "<reason>" --wait --json` or `yatd status <ID> review --note "<summary>" --wait --json`.
 - **On completion:** Once verified, mark the task complete with `yatd done <ID> --wait --json`.
+- **Sandbox execution:** `yatd` connects to the host daemon (`~/.yatd/ipc.sock`) and local YATD data dir (`~/Library/Application Support/yatd` on macOS). When running inside a sandboxed agent (Codex, Antigravity, etc.), execute `yatd` outside the sandbox (escalated/host permissions) so IPC and Notion sync succeed.
 - **Safety & resilience:** Never print or log Notion tokens. If `yatd` is unavailable or offline, note it briefly and continue without blocking the user's work.
 ```
 
@@ -162,12 +163,35 @@ Keep the user's shared YATD (Notion) task database synchronized via the `yatd` C
 - **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects bound git repos and falls back to `Global`/default), then mark it active with `yatd start <ID> --wait --json`. For subtasks of an existing milestone, use `yatd slice <PARENT_ID> "<title>" --wait --json`.
 - **On blocked / review:** Update with `yatd status <ID> blocked --note "<reason>" --wait --json` or `yatd status <ID> review --note "<summary>" --wait --json`.
 - **On completion:** Once verified, mark the task complete with `yatd done <ID> --wait --json`.
+- **Sandbox execution:** `yatd` connects to the host daemon (`~/.yatd/ipc.sock`) and local YATD data dir (`~/Library/Application Support/yatd` on macOS). When running inside a sandboxed agent (Codex, Antigravity, etc.), execute `yatd` outside the sandbox (escalated/host permissions) so IPC and Notion sync succeed.
 - **Safety & resilience:** Never print or log Notion tokens. If `yatd` is unavailable or offline, note it briefly and continue without blocking the user's work.
 EOF
 
 ln -sf ~/.gemini/GEMINI.md ~/.gemini/config/GEMINI.md
 cat ~/.gemini/GEMINI.md >> ~/.codex/AGENTS.md
 cat ~/.gemini/GEMINI.md >> ~/.claude/CLAUDE.md
+```
+
+### Codex sandbox rules (optional, recommended)
+
+If Codex runs inside a macOS sandbox that blocks `~/.yatd/ipc.sock` and `~/Library/Application Support/yatd`, add allow rules to `~/.codex/rules/default.rules` for safe `yatd` subcommands (keeping `yatd rm` and `yatd auth set-token` prompted):
+
+```starlark
+prefix_rule(pattern=["yatd", "ls"], decision="allow")
+prefix_rule(pattern=["yatd", "show"], decision="allow")
+prefix_rule(pattern=["yatd", "add"], decision="allow")
+prefix_rule(pattern=["yatd", "start"], decision="allow")
+prefix_rule(pattern=["yatd", "done"], decision="allow")
+prefix_rule(pattern=["yatd", "reopen"], decision="allow")
+prefix_rule(pattern=["yatd", "status"], decision="allow")
+prefix_rule(pattern=["yatd", "slice"], decision="allow")
+prefix_rule(pattern=["yatd", "edit"], decision="allow")
+prefix_rule(pattern=["yatd", "note"], decision="allow")
+prefix_rule(pattern=["yatd", "carry-over"], decision="allow")
+prefix_rule(pattern=["yatd", "sync"], decision="allow")
+prefix_rule(pattern=["yatd", "projects"], decision="allow")
+prefix_rule(pattern=["yatd", "auth", "status"], decision="allow")
+prefix_rule(pattern=["yatd", "config", "show"], decision="allow")
 ```
 
 ---

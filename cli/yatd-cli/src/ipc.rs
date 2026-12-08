@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -9,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, Mutex};
 use yatd_core::{
-    resolve_auth, runtime_dir, ConnectionMode, Horizon, LocalConfig, LocalStore, NotionHttp,
-    NotionSource, NotionTransport, NtnCli, Planner, ProjectKind, QuickAdd, ResolvedAuth,
-    StoreSnapshot, SyncEngine, TaskChange, TaskDate, TaskStatus, TodoTask,
+    resolve_auth, runtime_dir, ConnectionMode, FlushReport, Horizon, LocalConfig, LocalStore,
+    NotionHttp, NotionSource, NotionTransport, NtnCli, Planner, ProjectKind, QueuedMutation,
+    QuickAdd, ResolvedAuth, StoreSnapshot, SyncEngine, TaskChange, TaskDate, TaskStatus, TodoTask,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,11 +128,49 @@ struct DaemonState {
     sync_engine: Option<Arc<SyncEngine>>,
     auth_fingerprint: Option<ResolvedAuth>,
     sync_enabled: bool,
+    custom_transport: bool,
+    id_remap: HashMap<String, String>,
+    in_flight_creates: HashSet<String>,
+}
+
+impl DaemonState {
+    fn resolve_id(&self, id: &str) -> String {
+        self.id_remap
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    fn mark_inflight_creates(&mut self) {
+        self.in_flight_creates.clear();
+        for q in &self.store.queue {
+            if let QueuedMutation::Create { local_id, .. } = q {
+                self.in_flight_creates.insert(local_id.clone());
+            }
+        }
+    }
+
+    fn apply_flush_report(
+        &mut self,
+        synced_snapshot: StoreSnapshot,
+        report: &FlushReport,
+        replace_full_snapshot: bool,
+    ) {
+        for (local_id, real_id) in &report.id_remap {
+            self.id_remap.insert(local_id.clone(), real_id.clone());
+        }
+        self.in_flight_creates.clear();
+        self.store
+            .reconcile_after_network(synced_snapshot, report, replace_full_snapshot);
+    }
 }
 
 fn ensure_sync_engine(guard: &mut DaemonState, cfg_dir: &Path) -> Option<Arc<SyncEngine>> {
     if !guard.sync_enabled {
         return None;
+    }
+    if guard.custom_transport {
+        return guard.sync_engine.clone();
     }
     let cfg = LocalConfig::load(cfg_dir).unwrap_or_default();
     let current_auth = resolve_auth(&cfg);
@@ -146,6 +185,7 @@ fn ensure_sync_engine(guard: &mut DaemonState, cfg_dir: &Path) -> Option<Arc<Syn
 
 pub struct DaemonHub {
     state: Arc<Mutex<DaemonState>>,
+    sync_lock: Arc<Mutex<()>>,
     tx: broadcast::Sender<StoreSnapshot>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     cfg_dir: PathBuf,
@@ -160,11 +200,45 @@ impl DaemonHub {
             sync_engine: None,
             auth_fingerprint: None,
             sync_enabled,
+            custom_transport: false,
+            id_remap: HashMap::new(),
+            in_flight_creates: HashSet::new(),
         }));
+        let sync_lock = Arc::new(Mutex::new(()));
         let (tx, _rx) = broadcast::channel::<StoreSnapshot>(64);
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         Ok(Self {
             state,
+            sync_lock,
+            tx,
+            shutdown_tx,
+            cfg_dir,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn new_with_transport(
+        cfg_dir: PathBuf,
+        dt_dir: PathBuf,
+        transport: Arc<dyn NotionTransport>,
+    ) -> Result<Self> {
+        let store = LocalStore::load(&dt_dir)?;
+        let state = Arc::new(Mutex::new(DaemonState {
+            dt_dir,
+            store,
+            sync_engine: Some(Arc::new(SyncEngine::new(transport))),
+            auth_fingerprint: None,
+            sync_enabled: true,
+            custom_transport: true,
+            id_remap: HashMap::new(),
+            in_flight_creates: HashSet::new(),
+        }));
+        let sync_lock = Arc::new(Mutex::new(()));
+        let (tx, _rx) = broadcast::channel::<StoreSnapshot>(64);
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        Ok(Self {
+            state,
+            sync_lock,
             tx,
             shutdown_tx,
             cfg_dir,
@@ -177,10 +251,13 @@ impl DaemonHub {
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let state = Arc::clone(&self.state);
+        let sync_lock = Arc::clone(&self.sync_lock);
         let tx = self.tx.clone();
         let stx = self.shutdown_tx.clone();
         let cdir = self.cfg_dir.clone();
-        tokio::spawn(async move { handle_connection(reader, writer, state, tx, stx, cdir).await })
+        tokio::spawn(async move {
+            handle_connection(reader, writer, state, sync_lock, tx, stx, cdir).await
+        })
     }
 }
 
@@ -226,12 +303,13 @@ pub async fn run_daemon_with_sync(
     // Background Notion sync loop (single poller shared by all Herdr panes and CLI callers).
     if sync_enabled {
         let state = Arc::clone(&hub.state);
+        let sync_lock = Arc::clone(&hub.sync_lock);
         let tx = hub.tx.clone();
         let cfg_dir = cfg_dir.clone();
         let mut srx = hub.shutdown_tx.subscribe();
 
         tokio::spawn(async move {
-            perform_daemon_sync(&state, &tx, &cfg_dir, false).await;
+            perform_daemon_sync(&state, &sync_lock, &tx, &cfg_dir, false).await;
 
             let mut tick_idx: u64 = 0;
             loop {
@@ -244,7 +322,7 @@ pub async fn run_daemon_with_sync(
                 let sleep_secs = (poll_secs as i64 + jitter).max(5) as u64;
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {
-                        perform_daemon_sync(&state, &tx, &cfg_dir, false).await;
+                        perform_daemon_sync(&state, &sync_lock, &tx, &cfg_dir, false).await;
                     }
                     _ = srx.changed() => {
                         if *srx.borrow() {
@@ -309,50 +387,52 @@ pub async fn run_daemon_with_sync(
 
 async fn perform_daemon_sync(
     state: &Arc<Mutex<DaemonState>>,
+    sync_lock: &Arc<Mutex<()>>,
     tx: &broadcast::Sender<StoreSnapshot>,
     cfg_dir: &Path,
     force_full: bool,
 ) -> Option<String> {
-    let engine = {
+    let _sync_guard = sync_lock.lock().await;
+
+    let (engine, mut store_copy) = {
         let mut guard = state.lock().await;
         if !guard.sync_enabled {
             return None;
         }
-        ensure_sync_engine(&mut guard, cfg_dir)
-    };
-
-    let Some(engine) = engine else {
-        return Some("Notion credentials not configured.".to_string());
-    };
-
-    let mut store_copy = {
-        let guard = state.lock().await;
-        LocalStore {
+        let engine = ensure_sync_engine(&mut guard, cfg_dir);
+        guard.mark_inflight_creates();
+        let copy = LocalStore {
             data_dir: guard.dt_dir.clone(),
             snapshot: guard.store.snapshot.clone(),
             queue: guard.store.queue.clone(),
-        }
+        };
+        (engine, copy)
     };
 
-    let result = engine.sync(&mut store_copy, force_full).await;
+    let Some(engine) = engine else {
+        let mut guard = state.lock().await;
+        guard.in_flight_creates.clear();
+        return Some("Notion credentials not configured.".to_string());
+    };
+
+    let mut report = FlushReport::default();
+    let result = engine
+        .sync_recording(&mut store_copy, force_full, &mut report)
+        .await;
     let mut guard = state.lock().await;
     let err_msg = match result {
         Ok(()) => {
-            // Re-merge any new mutations queued while network sync ran
-            let extra_queue = guard.store.queue.clone();
-            guard.store.snapshot = store_copy.snapshot;
-            if guard.store.queue.len() > store_copy.queue.len() {
-                // Keep newly added mutations on top of flushed ones
-                guard.store.queue = extra_queue;
-            } else {
-                guard.store.queue = store_copy.queue;
-            }
-            guard.store.snapshot.pending_count = guard.store.queue.len();
+            guard.apply_flush_report(store_copy.snapshot, &report, true);
             let _ = guard.store.save();
             None
         }
         Err(e) => {
             let msg = e.to_string();
+            if !report.flushed_op_ids.is_empty() {
+                guard.apply_flush_report(store_copy.snapshot, &report, false);
+            } else {
+                guard.in_flight_creates.clear();
+            }
             guard.store.snapshot.last_error = Some(msg.clone());
             let _ = guard.store.save();
             Some(msg)
@@ -364,62 +444,64 @@ async fn perform_daemon_sync(
 
 async fn perform_daemon_flush(
     state: &Arc<Mutex<DaemonState>>,
+    sync_lock: &Arc<Mutex<()>>,
     tx: &broadcast::Sender<StoreSnapshot>,
     cfg_dir: &Path,
 ) -> Option<String> {
-    let (engine, is_empty) = {
+    let _sync_guard = sync_lock.lock().await;
+
+    loop {
+        let (engine, mut store_copy) = {
+            let mut guard = state.lock().await;
+            if !guard.sync_enabled || guard.store.queue.is_empty() {
+                return None;
+            }
+            let engine = ensure_sync_engine(&mut guard, cfg_dir);
+            guard.mark_inflight_creates();
+            let copy = LocalStore {
+                data_dir: guard.dt_dir.clone(),
+                snapshot: guard.store.snapshot.clone(),
+                queue: guard.store.queue.clone(),
+            };
+            (engine, copy)
+        };
+
+        let Some(engine) = engine else {
+            let mut guard = state.lock().await;
+            guard.in_flight_creates.clear();
+            return Some("Notion credentials not configured.".to_string());
+        };
+
+        let mut report = FlushReport::default();
+        let result = engine
+            .flush_queue_recording(&mut store_copy, &mut report)
+            .await;
         let mut guard = state.lock().await;
-        let is_empty = guard.store.queue.is_empty();
-        if !guard.sync_enabled {
+        let more_queued = match result {
+            Ok(()) => {
+                guard.apply_flush_report(store_copy.snapshot, &report, false);
+                guard.store.snapshot.last_error = None;
+                let _ = guard.store.save();
+                !guard.store.queue.is_empty()
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if !report.flushed_op_ids.is_empty() {
+                    guard.apply_flush_report(store_copy.snapshot, &report, false);
+                } else {
+                    guard.in_flight_creates.clear();
+                }
+                guard.store.snapshot.last_error = Some(msg.clone());
+                let _ = guard.store.save();
+                let _ = tx.send(guard.store.snapshot.clone());
+                return Some(msg);
+            }
+        };
+        let _ = tx.send(guard.store.snapshot.clone());
+        if !more_queued {
             return None;
         }
-        (ensure_sync_engine(&mut guard, cfg_dir), is_empty)
-    };
-
-    if is_empty {
-        return None;
     }
-
-    let Some(engine) = engine else {
-        return Some("Notion credentials not configured.".to_string());
-    };
-
-    let mut store_copy = {
-        let guard = state.lock().await;
-        LocalStore {
-            data_dir: guard.dt_dir.clone(),
-            snapshot: guard.store.snapshot.clone(),
-            queue: guard.store.queue.clone(),
-        }
-    };
-    let initial_queue_len = store_copy.queue.len();
-
-    let result = engine.flush_queue(&mut store_copy).await;
-    let mut guard = state.lock().await;
-    let err_msg = match result {
-        Ok(()) => {
-            guard.store.snapshot.open = store_copy.snapshot.open;
-            guard.store.snapshot.done_today = store_copy.snapshot.done_today;
-            if guard.store.queue.len() > initial_queue_len {
-                let extra: Vec<_> = guard.store.queue[initial_queue_len..].to_vec();
-                guard.store.queue = extra;
-            } else {
-                guard.store.queue = store_copy.queue;
-            }
-            guard.store.snapshot.pending_count = guard.store.queue.len();
-            guard.store.snapshot.last_error = None;
-            let _ = guard.store.save();
-            None
-        }
-        Err(e) => {
-            let msg = e.to_string();
-            guard.store.snapshot.last_error = Some(msg.clone());
-            let _ = guard.store.save();
-            Some(msg)
-        }
-    };
-    let _ = tx.send(guard.store.snapshot.clone());
-    err_msg
 }
 
 fn config_json_payload(cfg: &LocalConfig, snap: &StoreSnapshot) -> String {
@@ -443,6 +525,7 @@ async fn handle_connection<R, W>(
     reader: R,
     mut writer: W,
     state: Arc<Mutex<DaemonState>>,
+    sync_lock: Arc<Mutex<()>>,
     tx: broadcast::Sender<StoreSnapshot>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     cfg_dir: PathBuf,
@@ -482,7 +565,7 @@ where
             return Ok(());
         }
 
-        let resp = dispatch_request(req, &state, &tx, &shutdown_tx, &cfg_dir).await;
+        let resp = dispatch_request(req, &state, &sync_lock, &tx, &shutdown_tx, &cfg_dir).await;
         send_msg(&mut writer, &resp).await?;
     }
     Ok(())
@@ -491,6 +574,7 @@ where
 async fn dispatch_request(
     req: RpcRequest,
     state: &Arc<Mutex<DaemonState>>,
+    sync_lock: &Arc<Mutex<()>>,
     tx: &broadcast::Sender<StoreSnapshot>,
     shutdown_tx: &tokio::sync::watch::Sender<bool>,
     cfg_dir: &Path,
@@ -510,7 +594,8 @@ async fn dispatch_request(
             }
         }
         RpcRequest::Sync { force_full } => {
-            if let Some(err) = perform_daemon_sync(state, tx, cfg_dir, force_full).await {
+            if let Some(err) = perform_daemon_sync(state, sync_lock, tx, cfg_dir, force_full).await
+            {
                 return RpcMessage::Err { error: err };
             }
             let guard = state.lock().await;
@@ -521,7 +606,7 @@ async fn dispatch_request(
             }
         }
         RpcRequest::Flush => {
-            if let Some(err) = perform_daemon_flush(state, tx, cfg_dir).await {
+            if let Some(err) = perform_daemon_flush(state, sync_lock, tx, cfg_dir).await {
                 return RpcMessage::Err { error: err };
             }
             let guard = state.lock().await;
@@ -572,7 +657,7 @@ async fn dispatch_request(
                 let _ = tx.send(guard.store.snapshot.clone());
                 created
             };
-            trigger_background_flush(state, tx, cfg_dir);
+            trigger_background_flush(state, sync_lock, tx, cfg_dir);
             let guard = state.lock().await;
             RpcMessage::Ok {
                 snapshot: Some(guard.store.snapshot.clone()),
@@ -587,7 +672,7 @@ async fn dispatch_request(
                 let _ = tx.send(guard.store.snapshot.clone());
                 created
             };
-            trigger_background_flush(state, tx, cfg_dir);
+            trigger_background_flush(state, sync_lock, tx, cfg_dir);
             let guard = state.lock().await;
             RpcMessage::Ok {
                 snapshot: Some(guard.store.snapshot.clone()),
@@ -598,11 +683,15 @@ async fn dispatch_request(
         RpcRequest::UpdateTask { task_id, changes } => {
             let updated = {
                 let mut guard = state.lock().await;
-                let updated = guard.store.enqueue_update(&task_id, changes);
+                let resolved_id = guard.resolve_id(&task_id);
+                let inflight = guard.in_flight_creates.clone();
+                let updated = guard
+                    .store
+                    .enqueue_update_with_inflight(&resolved_id, changes, &inflight);
                 let _ = tx.send(guard.store.snapshot.clone());
                 updated
             };
-            trigger_background_flush(state, tx, cfg_dir);
+            trigger_background_flush(state, sync_lock, tx, cfg_dir);
             let guard = state.lock().await;
             match updated {
                 Some(t) => RpcMessage::Ok {
@@ -619,14 +708,18 @@ async fn dispatch_request(
             let now = Utc::now();
             let updated = {
                 let mut guard = state.lock().await;
-                let target = guard.store.find_task_by_ref(&task_id);
+                let resolved_id = guard.resolve_id(&task_id);
+                let target = guard.store.find_task_by_ref(&resolved_id);
                 let Some(task) = target else {
                     return RpcMessage::Err {
                         error: format!("Task not found: {task_id}"),
                     };
                 };
                 let changes = task.complete_changes(now);
-                let updated = guard.store.enqueue_update(&task.id, changes);
+                let inflight = guard.in_flight_creates.clone();
+                let updated = guard
+                    .store
+                    .enqueue_update_with_inflight(&task.id, changes, &inflight);
                 let day_start = guard.store.snapshot.settings.day_start_hour.unwrap_or(4);
                 let planner = Planner::new(day_start);
                 if let Some(next) = planner.next_instance(&task, now) {
@@ -645,7 +738,7 @@ async fn dispatch_request(
                 let _ = tx.send(guard.store.snapshot.clone());
                 updated
             };
-            trigger_background_flush(state, tx, cfg_dir);
+            trigger_background_flush(state, sync_lock, tx, cfg_dir);
             let guard = state.lock().await;
             RpcMessage::Ok {
                 snapshot: Some(guard.store.snapshot.clone()),
@@ -656,17 +749,21 @@ async fn dispatch_request(
         RpcRequest::ReopenTask { task_id } => {
             let updated = {
                 let mut guard = state.lock().await;
-                let Some(task) = guard.store.find_task_by_ref(&task_id) else {
+                let resolved_id = guard.resolve_id(&task_id);
+                let Some(task) = guard.store.find_task_by_ref(&resolved_id) else {
                     return RpcMessage::Err {
                         error: format!("Task not found: {task_id}"),
                     };
                 };
                 let changes = task.reopen_changes();
-                let updated = guard.store.enqueue_update(&task.id, changes);
+                let inflight = guard.in_flight_creates.clone();
+                let updated = guard
+                    .store
+                    .enqueue_update_with_inflight(&task.id, changes, &inflight);
                 let _ = tx.send(guard.store.snapshot.clone());
                 updated
             };
-            trigger_background_flush(state, tx, cfg_dir);
+            trigger_background_flush(state, sync_lock, tx, cfg_dir);
             let guard = state.lock().await;
             RpcMessage::Ok {
                 snapshot: Some(guard.store.snapshot.clone()),
@@ -678,7 +775,8 @@ async fn dispatch_request(
             let now = Utc::now();
             let updated = {
                 let mut guard = state.lock().await;
-                let Some(task) = guard.store.find_task_by_ref(&task_id) else {
+                let resolved_id = guard.resolve_id(&task_id);
+                let Some(task) = guard.store.find_task_by_ref(&resolved_id) else {
                     return RpcMessage::Err {
                         error: format!("Task not found: {task_id}"),
                     };
@@ -687,12 +785,15 @@ async fn dispatch_request(
                 let updated = if changes.is_empty() {
                     Some(task)
                 } else {
-                    guard.store.enqueue_update(&task.id, changes)
+                    let inflight = guard.in_flight_creates.clone();
+                    guard
+                        .store
+                        .enqueue_update_with_inflight(&task.id, changes, &inflight)
                 };
                 let _ = tx.send(guard.store.snapshot.clone());
                 updated
             };
-            trigger_background_flush(state, tx, cfg_dir);
+            trigger_background_flush(state, sync_lock, tx, cfg_dir);
             let guard = state.lock().await;
             RpcMessage::Ok {
                 snapshot: Some(guard.store.snapshot.clone()),
@@ -703,7 +804,8 @@ async fn dispatch_request(
         RpcRequest::SliceTask { parent_id, title } => {
             let created = {
                 let mut guard = state.lock().await;
-                let Some(parent) = guard.store.find_task_by_ref(&parent_id) else {
+                let resolved_pid = guard.resolve_id(&parent_id);
+                let Some(parent) = guard.store.find_task_by_ref(&resolved_pid) else {
                     return RpcMessage::Err {
                         error: format!("Parent task not found: {parent_id}"),
                     };
@@ -715,7 +817,7 @@ async fn dispatch_request(
                 let _ = tx.send(guard.store.snapshot.clone());
                 created
             };
-            trigger_background_flush(state, tx, cfg_dir);
+            trigger_background_flush(state, sync_lock, tx, cfg_dir);
             let guard = state.lock().await;
             RpcMessage::Ok {
                 snapshot: Some(guard.store.snapshot.clone()),
@@ -726,7 +828,8 @@ async fn dispatch_request(
         RpcRequest::CarryOver { task_id } => {
             let updated = {
                 let mut guard = state.lock().await;
-                let Some(task) = guard.store.find_task_by_ref(&task_id) else {
+                let resolved_id = guard.resolve_id(&task_id);
+                let Some(task) = guard.store.find_task_by_ref(&resolved_id) else {
                     return RpcMessage::Err {
                         error: format!("Task not found: {task_id}"),
                     };
@@ -741,11 +844,14 @@ async fn dispatch_request(
                         TaskStatus::Ready
                     }),
                 ];
-                let updated = guard.store.enqueue_update(&task.id, changes);
+                let inflight = guard.in_flight_creates.clone();
+                let updated = guard
+                    .store
+                    .enqueue_update_with_inflight(&task.id, changes, &inflight);
                 let _ = tx.send(guard.store.snapshot.clone());
                 updated
             };
-            trigger_background_flush(state, tx, cfg_dir);
+            trigger_background_flush(state, sync_lock, tx, cfg_dir);
             let guard = state.lock().await;
             RpcMessage::Ok {
                 snapshot: Some(guard.store.snapshot.clone()),
@@ -756,16 +862,20 @@ async fn dispatch_request(
         RpcRequest::TrashTask { task_id } => {
             let removed = {
                 let mut guard = state.lock().await;
-                let Some(task) = guard.store.find_task_by_ref(&task_id) else {
+                let resolved_id = guard.resolve_id(&task_id);
+                let Some(task) = guard.store.find_task_by_ref(&resolved_id) else {
                     return RpcMessage::Err {
                         error: format!("Task not found: {task_id}"),
                     };
                 };
-                let removed = guard.store.enqueue_trash(&task.id);
+                let inflight = guard.in_flight_creates.clone();
+                let removed = guard
+                    .store
+                    .enqueue_trash_with_inflight(&task.id, &inflight);
                 let _ = tx.send(guard.store.snapshot.clone());
                 removed
             };
-            trigger_background_flush(state, tx, cfg_dir);
+            trigger_background_flush(state, sync_lock, tx, cfg_dir);
             let guard = state.lock().await;
             RpcMessage::Ok {
                 snapshot: Some(guard.store.snapshot.clone()),
@@ -807,7 +917,7 @@ async fn dispatch_request(
                 guard.auth_fingerprint = None;
                 guard.sync_engine = None;
             }
-            if let Some(err) = perform_daemon_sync(state, tx, cfg_dir, false).await {
+            if let Some(err) = perform_daemon_sync(state, sync_lock, tx, cfg_dir, false).await {
                 return RpcMessage::Err { error: err };
             }
             let guard = state.lock().await;
@@ -818,41 +928,54 @@ async fn dispatch_request(
             }
         }
         RpcRequest::InitLists => {
-            let engine = {
+            let _sync_guard = sync_lock.lock().await;
+            let (engine, mut copy) = {
                 let mut guard = state.lock().await;
-                ensure_sync_engine(&mut guard, cfg_dir)
+                let engine = ensure_sync_engine(&mut guard, cfg_dir);
+                guard.mark_inflight_creates();
+                let copy = LocalStore {
+                    data_dir: guard.dt_dir.clone(),
+                    snapshot: guard.store.snapshot.clone(),
+                    queue: guard.store.queue.clone(),
+                };
+                (engine, copy)
             };
             let Some(engine) = engine else {
+                let mut guard = state.lock().await;
+                guard.in_flight_creates.clear();
                 return RpcMessage::Err {
                     error: "Notion credentials not configured.".into(),
                 };
             };
-            let mut copy = {
-                let guard = state.lock().await;
-                LocalStore {
-                    data_dir: guard.dt_dir.clone(),
-                    snapshot: guard.store.snapshot.clone(),
-                    queue: guard.store.queue.clone(),
-                }
-            };
             if let Err(e) = engine.ensure_initialized(&mut copy).await {
+                let mut guard = state.lock().await;
+                guard.in_flight_creates.clear();
                 return RpcMessage::Err {
                     error: e.to_string(),
                 };
             }
             if let Err(e) = engine.ensure_default_lists(&mut copy).await {
+                let mut guard = state.lock().await;
+                guard.in_flight_creates.clear();
                 return RpcMessage::Err {
                     error: e.to_string(),
                 };
             }
-            if let Err(e) = engine.sync(&mut copy, false).await {
+            let mut report = FlushReport::default();
+            if let Err(e) = engine.sync_recording(&mut copy, false, &mut report).await {
+                let mut guard = state.lock().await;
+                if !report.flushed_op_ids.is_empty() {
+                    guard.apply_flush_report(copy.snapshot, &report, false);
+                } else {
+                    guard.in_flight_creates.clear();
+                }
+                let _ = guard.store.save();
                 return RpcMessage::Err {
                     error: e.to_string(),
                 };
             }
             let mut guard = state.lock().await;
-            guard.store.snapshot = copy.snapshot;
-            guard.store.queue = copy.queue;
+            guard.apply_flush_report(copy.snapshot, &report, true);
             let _ = guard.store.save();
             let snap = guard.store.snapshot.clone();
             let _ = tx.send(snap.clone());
@@ -869,24 +992,28 @@ async fn dispatch_request(
                     error: "Project name cannot be empty".into(),
                 };
             }
-            let engine = {
+            let _sync_guard = sync_lock.lock().await;
+            let (engine, mut copy) = {
                 let mut guard = state.lock().await;
-                ensure_sync_engine(&mut guard, cfg_dir)
+                let engine = ensure_sync_engine(&mut guard, cfg_dir);
+                guard.mark_inflight_creates();
+                let copy = LocalStore {
+                    data_dir: guard.dt_dir.clone(),
+                    snapshot: guard.store.snapshot.clone(),
+                    queue: guard.store.queue.clone(),
+                };
+                (engine, copy)
             };
             let Some(engine) = engine else {
+                let mut guard = state.lock().await;
+                guard.in_flight_creates.clear();
                 return RpcMessage::Err {
                     error: "Notion credentials not configured.".into(),
                 };
             };
-            let mut copy = {
-                let guard = state.lock().await;
-                LocalStore {
-                    data_dir: guard.dt_dir.clone(),
-                    snapshot: guard.store.snapshot.clone(),
-                    queue: guard.store.queue.clone(),
-                }
-            };
             if let Err(e) = engine.ensure_initialized(&mut copy).await {
+                let mut guard = state.lock().await;
+                guard.in_flight_creates.clear();
                 return RpcMessage::Err {
                     error: e.to_string(),
                 };
@@ -894,6 +1021,8 @@ async fn dispatch_request(
             let root = match engine.resolve_root_page_id(&mut copy).await {
                 Ok(id) => id,
                 Err(e) => {
+                    let mut guard = state.lock().await;
+                    guard.in_flight_creates.clear();
                     return RpcMessage::Err {
                         error: e.to_string(),
                     };
@@ -909,6 +1038,8 @@ async fn dispatch_request(
             {
                 Ok(p) => p,
                 Err(e) => {
+                    let mut guard = state.lock().await;
+                    guard.in_flight_creates.clear();
                     return RpcMessage::Err {
                         error: e.to_string(),
                     };
@@ -916,14 +1047,21 @@ async fn dispatch_request(
             };
             copy.snapshot.settings.projects.push(proj);
             copy.snapshot.settings.updated_at = Some(Utc::now());
-            if let Err(e) = engine.sync(&mut copy, false).await {
+            let mut report = FlushReport::default();
+            if let Err(e) = engine.sync_recording(&mut copy, false, &mut report).await {
+                let mut guard = state.lock().await;
+                if !report.flushed_op_ids.is_empty() {
+                    guard.apply_flush_report(copy.snapshot, &report, false);
+                } else {
+                    guard.in_flight_creates.clear();
+                }
+                let _ = guard.store.save();
                 return RpcMessage::Err {
                     error: e.to_string(),
                 };
             }
             let mut guard = state.lock().await;
-            guard.store.snapshot = copy.snapshot;
-            guard.store.queue = copy.queue;
+            guard.apply_flush_report(copy.snapshot, &report, true);
             let _ = guard.store.save();
             let snap = guard.store.snapshot.clone();
             let _ = tx.send(snap.clone());
@@ -938,24 +1076,28 @@ async fn dispatch_request(
             remote,
             repo_name,
         } => {
-            let engine = {
+            let _sync_guard = sync_lock.lock().await;
+            let (engine, mut copy) = {
                 let mut guard = state.lock().await;
-                ensure_sync_engine(&mut guard, cfg_dir)
+                let engine = ensure_sync_engine(&mut guard, cfg_dir);
+                guard.mark_inflight_creates();
+                let copy = LocalStore {
+                    data_dir: guard.dt_dir.clone(),
+                    snapshot: guard.store.snapshot.clone(),
+                    queue: guard.store.queue.clone(),
+                };
+                (engine, copy)
             };
             let Some(engine) = engine else {
+                let mut guard = state.lock().await;
+                guard.in_flight_creates.clear();
                 return RpcMessage::Err {
                     error: "Notion credentials not configured.".into(),
                 };
             };
-            let mut copy = {
-                let guard = state.lock().await;
-                LocalStore {
-                    data_dir: guard.dt_dir.clone(),
-                    snapshot: guard.store.snapshot.clone(),
-                    queue: guard.store.queue.clone(),
-                }
-            };
             if let Err(e) = engine.ensure_initialized(&mut copy).await {
+                let mut guard = state.lock().await;
+                guard.in_flight_creates.clear();
                 return RpcMessage::Err {
                     error: e.to_string(),
                 };
@@ -976,6 +1118,8 @@ async fn dispatch_request(
                 let root = match engine.resolve_root_page_id(&mut copy).await {
                     Ok(id) => id,
                     Err(e) => {
+                        let mut guard = state.lock().await;
+                        guard.in_flight_creates.clear();
                         return RpcMessage::Err {
                             error: e.to_string(),
                         };
@@ -991,6 +1135,8 @@ async fn dispatch_request(
                 {
                     Ok(p) => p,
                     Err(e) => {
+                        let mut guard = state.lock().await;
+                        guard.in_flight_creates.clear();
                         return RpcMessage::Err {
                             error: e.to_string(),
                         };
@@ -1002,14 +1148,21 @@ async fn dispatch_request(
                 name
             };
             copy.snapshot.settings.updated_at = Some(Utc::now());
-            if let Err(e) = engine.sync(&mut copy, false).await {
+            let mut report = FlushReport::default();
+            if let Err(e) = engine.sync_recording(&mut copy, false, &mut report).await {
+                let mut guard = state.lock().await;
+                if !report.flushed_op_ids.is_empty() {
+                    guard.apply_flush_report(copy.snapshot, &report, false);
+                } else {
+                    guard.in_flight_creates.clear();
+                }
+                let _ = guard.store.save();
                 return RpcMessage::Err {
                     error: e.to_string(),
                 };
             }
             let mut guard = state.lock().await;
-            guard.store.snapshot = copy.snapshot;
-            guard.store.queue = copy.queue;
+            guard.apply_flush_report(copy.snapshot, &report, true);
             let _ = guard.store.save();
             let snap = guard.store.snapshot.clone();
             let _ = tx.send(snap.clone());
@@ -1083,36 +1236,16 @@ async fn dispatch_request(
 
 fn trigger_background_flush(
     state: &Arc<Mutex<DaemonState>>,
+    sync_lock: &Arc<Mutex<()>>,
     tx: &broadcast::Sender<StoreSnapshot>,
     cfg_dir: &Path,
 ) {
     let state = Arc::clone(state);
+    let sync_lock = Arc::clone(sync_lock);
     let tx = tx.clone();
     let cfg_dir = cfg_dir.to_path_buf();
     tokio::spawn(async move {
-        let engine = {
-            let mut guard = state.lock().await;
-            ensure_sync_engine(&mut guard, &cfg_dir)
-        };
-        if let Some(engine) = engine {
-            let mut copy = {
-                let guard = state.lock().await;
-                LocalStore {
-                    data_dir: guard.dt_dir.clone(),
-                    snapshot: guard.store.snapshot.clone(),
-                    queue: guard.store.queue.clone(),
-                }
-            };
-            if engine.flush_queue(&mut copy).await.is_ok() {
-                let mut guard = state.lock().await;
-                guard.store.snapshot.open = copy.snapshot.open;
-                guard.store.snapshot.done_today = copy.snapshot.done_today;
-                guard.store.queue = copy.queue;
-                guard.store.snapshot.pending_count = guard.store.queue.len();
-                let _ = guard.store.save();
-                let _ = tx.send(guard.store.snapshot.clone());
-            }
-        }
+        let _ = perform_daemon_flush(&state, &sync_lock, &tx, &cfg_dir).await;
     });
 }
 

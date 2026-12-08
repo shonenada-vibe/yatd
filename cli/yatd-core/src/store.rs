@@ -60,6 +60,39 @@ pub enum QueuedMutation {
     },
 }
 
+impl QueuedMutation {
+    pub fn op_id(&self) -> &str {
+        match self {
+            QueuedMutation::Create { op_id, .. }
+            | QueuedMutation::Update { op_id, .. }
+            | QueuedMutation::Trash { op_id, .. } => op_id,
+        }
+    }
+
+    pub fn remap_local_id(&mut self, id_remap: &HashMap<String, String>) {
+        match self {
+            QueuedMutation::Create { task, .. } => {
+                if let Some(pid) = task.parent_id.as_ref() {
+                    if let Some(real_pid) = id_remap.get(pid) {
+                        task.parent_id = Some(real_pid.clone());
+                    }
+                }
+            }
+            QueuedMutation::Update { task_id, .. } | QueuedMutation::Trash { task_id, .. } => {
+                if let Some(real_id) = id_remap.get(task_id) {
+                    *task_id = real_id.clone();
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct FlushReport {
+    pub flushed_op_ids: HashSet<String>,
+    pub id_remap: HashMap<String, String>,
+}
+
 pub struct LocalStore {
     pub data_dir: PathBuf,
     pub snapshot: StoreSnapshot,
@@ -223,6 +256,15 @@ impl LocalStore {
     }
 
     pub fn enqueue_update(&mut self, task_id: &str, changes: Vec<TaskChange>) -> Option<TodoTask> {
+        self.enqueue_update_with_inflight(task_id, changes, &HashSet::new())
+    }
+
+    pub fn enqueue_update_with_inflight(
+        &mut self,
+        task_id: &str,
+        changes: Vec<TaskChange>,
+        in_flight_creates: &HashSet<String>,
+    ) -> Option<TodoTask> {
         if changes.is_empty() {
             return None;
         }
@@ -245,16 +287,19 @@ impl LocalStore {
             self.snapshot.open.push(updated.clone());
         }
 
-        if task_id.starts_with("local-") {
-            // Update draft in place inside queued Create mutation.
+        let mut merged_in_place = false;
+        if task_id.starts_with("local-") && !in_flight_creates.contains(task_id) {
+            // Update draft in place inside queued Create mutation if not yet sent to Notion.
             for q in &mut self.queue {
                 if let QueuedMutation::Create { local_id, task, .. } = q {
                     if local_id == task_id {
                         *task = updated.clone();
+                        merged_in_place = true;
                     }
                 }
             }
-        } else {
+        }
+        if !merged_in_place {
             self.queue.push(QueuedMutation::Update {
                 op_id: Uuid::new_v4().to_string(),
                 task_id: task_id.to_string(),
@@ -268,6 +313,14 @@ impl LocalStore {
     }
 
     pub fn enqueue_trash(&mut self, task_id: &str) -> Option<TodoTask> {
+        self.enqueue_trash_with_inflight(task_id, &HashSet::new())
+    }
+
+    pub fn enqueue_trash_with_inflight(
+        &mut self,
+        task_id: &str,
+        in_flight_creates: &HashSet<String>,
+    ) -> Option<TodoTask> {
         let removed = self
             .snapshot
             .open
@@ -279,7 +332,7 @@ impl LocalStore {
         self.snapshot.open.retain(|t| t.id != task_id);
         self.snapshot.done_today.retain(|t| t.id != task_id);
 
-        if task_id.starts_with("local-") {
+        if task_id.starts_with("local-") && !in_flight_creates.contains(task_id) {
             self.queue.retain(|q| !matches!(q, QueuedMutation::Create { local_id, .. } if local_id == task_id));
         } else {
             self.queue.push(QueuedMutation::Trash {
@@ -291,6 +344,67 @@ impl LocalStore {
         self.snapshot.pending_count = self.queue.len();
         let _ = self.save();
         Some(removed)
+    }
+
+    /// Reconciles live daemon state after a network flush/sync completes, dropping flushed
+    /// operations, remapping `local-*` IDs on any operations queued concurrently, and
+    /// re-applying those still-queued operations onto the snapshot.
+    pub fn reconcile_after_network(
+        &mut self,
+        synced_snapshot: StoreSnapshot,
+        report: &FlushReport,
+        replace_full_snapshot: bool,
+    ) {
+        self.queue.retain(|q| !report.flushed_op_ids.contains(q.op_id()));
+        for item in &mut self.queue {
+            item.remap_local_id(&report.id_remap);
+        }
+
+        if replace_full_snapshot {
+            self.snapshot = synced_snapshot;
+        } else {
+            self.snapshot.open = synced_snapshot.open;
+            self.snapshot.done_today = synced_snapshot.done_today;
+            self.snapshot.last_error = None;
+        }
+
+        for item in self.queue.clone() {
+            match item {
+                QueuedMutation::Create { task, .. } => {
+                    if !self.snapshot.open.iter().any(|t| t.id == task.id)
+                        && !self.snapshot.done_today.iter().any(|t| t.id == task.id)
+                    {
+                        self.snapshot.open.push(task);
+                    }
+                }
+                QueuedMutation::Update {
+                    task_id, changes, ..
+                } => {
+                    let current = self
+                        .snapshot
+                        .open
+                        .iter()
+                        .chain(self.snapshot.done_today.iter())
+                        .find(|t| t.id == task_id)
+                        .cloned();
+                    if let Some(task) = current {
+                        let updated = task.applying(&changes);
+                        self.snapshot.open.retain(|t| t.id != task_id);
+                        self.snapshot.done_today.retain(|t| t.id != task_id);
+                        if updated.done {
+                            self.snapshot.done_today.push(updated);
+                        } else {
+                            self.snapshot.open.push(updated);
+                        }
+                    }
+                }
+                QueuedMutation::Trash { task_id, .. } => {
+                    self.snapshot.open.retain(|t| t.id != task_id);
+                    self.snapshot.done_today.retain(|t| t.id != task_id);
+                }
+            }
+        }
+        self.snapshot.pending_count = self.queue.len();
     }
 
     pub fn find_task_by_ref(&self, reference: &str) -> Option<TodoTask> {
@@ -446,10 +560,20 @@ impl SyncEngine {
 
     /// Flushes persistent offline mutations to Notion in FIFO order.
     pub async fn flush_queue(&self, store: &mut LocalStore) -> Result<(), NotionError> {
-        let mut id_remap: HashMap<String, String> = HashMap::new();
+        let mut report = FlushReport::default();
+        self.flush_queue_recording(store, &mut report).await
+    }
 
+    /// Flushes persistent offline mutations to Notion in FIFO order, recording every
+    /// completed `op_id` and `local_id -> real_id` mapping into `report` even on partial failure.
+    pub async fn flush_queue_recording(
+        &self,
+        store: &mut LocalStore,
+        report: &mut FlushReport,
+    ) -> Result<(), NotionError> {
         while !store.queue.is_empty() {
             let item = store.queue[0].clone();
+            let op_id = item.op_id().to_string();
             match item {
                 QueuedMutation::Create {
                     local_id,
@@ -458,13 +582,13 @@ impl SyncEngine {
                     ..
                 } => {
                     if let Some(ref pid) = task.parent_id {
-                        if let Some(real_pid) = id_remap.get(pid) {
+                        if let Some(real_pid) = report.id_remap.get(pid) {
                             task.parent_id = Some(real_pid.clone());
                         }
                     }
                     let src = NotionSource::new(&project_id, Arc::clone(&self.transport));
                     let created = src.create(&task).await?;
-                    id_remap.insert(local_id.clone(), created.id.clone());
+                    report.id_remap.insert(local_id.clone(), created.id.clone());
                     for t in &mut store.snapshot.open {
                         if t.id == local_id {
                             *t = created.clone();
@@ -477,7 +601,7 @@ impl SyncEngine {
                     changes,
                     ..
                 } => {
-                    let resolved_id = id_remap.get(&task_id).cloned().unwrap_or(task_id);
+                    let resolved_id = report.id_remap.get(&task_id).cloned().unwrap_or(task_id);
                     let src = NotionSource::new(&project_id, Arc::clone(&self.transport));
                     src.update(&resolved_id, &changes).await?;
                 }
@@ -486,11 +610,12 @@ impl SyncEngine {
                     project_id,
                     ..
                 } => {
-                    let resolved_id = id_remap.get(&task_id).cloned().unwrap_or(task_id);
+                    let resolved_id = report.id_remap.get(&task_id).cloned().unwrap_or(task_id);
                     let src = NotionSource::new(&project_id, Arc::clone(&self.transport));
                     src.trash(&resolved_id).await?;
                 }
             }
+            report.flushed_op_ids.insert(op_id);
             store.queue.remove(0);
             store.snapshot.pending_count = store.queue.len();
             let _ = store.save();
@@ -502,7 +627,17 @@ impl SyncEngine {
     /// Syncs shared settings, schema migrations, and tasks across all projects (delta when recent,
     /// full reconcile every 10 minutes or on first sync).
     pub async fn sync(&self, store: &mut LocalStore, force_full: bool) -> Result<(), NotionError> {
-        self.flush_queue(store).await?;
+        let mut report = FlushReport::default();
+        self.sync_recording(store, force_full, &mut report).await
+    }
+
+    pub async fn sync_recording(
+        &self,
+        store: &mut LocalStore,
+        force_full: bool,
+        report: &mut FlushReport,
+    ) -> Result<(), NotionError> {
+        self.flush_queue_recording(store, report).await?;
 
         if store.snapshot.settings.projects.is_empty() {
             self.ensure_initialized(store).await?;

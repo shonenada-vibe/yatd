@@ -504,4 +504,326 @@ mod tests {
         ));
         assert!(!crate::ipc::is_permission_denied(&not_found));
     }
+
+    struct SlowMockTransport {
+        post_delay_ms: u64,
+        post_count: std::sync::atomic::AtomicUsize,
+        patch_paths: std::sync::Mutex<Vec<String>>,
+        pages: std::sync::Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl SlowMockTransport {
+        fn new(post_delay_ms: u64) -> Self {
+            Self {
+                post_delay_ms,
+                post_count: std::sync::atomic::AtomicUsize::new(0),
+                patch_paths: std::sync::Mutex::new(Vec::new()),
+                pages: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl yatd_core::NotionTransport for SlowMockTransport {
+        async fn api(
+            &self,
+            path: &str,
+            method: &str,
+            body: Option<serde_json::Value>,
+        ) -> Result<Vec<u8>, yatd_core::NotionError> {
+            use serde_json::json;
+            use std::sync::atomic::Ordering;
+
+            if method == "GET" && path.starts_with("/v1/data_sources/") {
+                return Ok(serde_json::to_vec(&json!({
+                    "object": "data_source",
+                    "id": "ds-1",
+                    "title": [{ "plain_text": "YATD" }],
+                    "database_parent": { "page_id": "root-1" },
+                    "properties": {
+                        "Name": { "type": "title" },
+                        "Done": { "type": "checkbox" },
+                        "Date": { "type": "date" },
+                        "Repeat": { "type": "select" },
+                        "Started": { "type": "date" },
+                        "Finished": { "type": "date" },
+                        "Plan Start": { "type": "date" },
+                        "Horizon": { "type": "select" },
+                        "Status": { "type": "select" },
+                        "Parent ID": { "type": "rich_text" },
+                        "Notes": { "type": "rich_text" }
+                    }
+                }))
+                .unwrap());
+            }
+            if method == "GET" && path == "/v1/pages/root-1" {
+                return Ok(serde_json::to_vec(&json!({
+                    "object": "page",
+                    "id": "root-1",
+                    "parent": { "type": "workspace" },
+                    "properties": { "title": { "type": "title", "title": [{ "plain_text": "YATD" }] } }
+                }))
+                .unwrap());
+            }
+            if method == "GET" && path.starts_with("/v1/blocks/") {
+                return Ok(serde_json::to_vec(&json!({
+                    "object": "list",
+                    "results": [],
+                    "has_more": false
+                }))
+                .unwrap());
+            }
+            if method == "PATCH" && path.contains("/children") {
+                return Ok(serde_json::to_vec(&json!({
+                    "results": [{
+                        "id": "toggle-1",
+                        "type": "toggle",
+                        "toggle": { "rich_text": [{ "plain_text": "YATD settings" }] }
+                    }]
+                }))
+                .unwrap());
+            }
+            if method == "POST" && path.ends_with("/query") {
+                let pages = self.pages.lock().unwrap().clone();
+                return Ok(serde_json::to_vec(&json!({
+                    "object": "list",
+                    "results": pages,
+                    "has_more": false
+                }))
+                .unwrap());
+            }
+            if method == "POST" && path == "/v1/pages" {
+                if self.post_delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(self.post_delay_ms)).await;
+                }
+                let seq = self.post_count.fetch_add(1, Ordering::SeqCst) + 1;
+                let id = format!("page-created-{seq}");
+                let props = body.unwrap().get("properties").cloned().unwrap();
+                let new_page = json!({
+                    "object": "page",
+                    "id": id,
+                    "created_time": "2026-12-08T02:00:00.000Z",
+                    "last_edited_time": "2026-12-08T02:00:00.000Z",
+                    "in_trash": false,
+                    "properties": {
+                        "Name": { "title": [{ "plain_text": props["Name"]["title"][0]["text"]["content"].as_str().unwrap_or("New") }] },
+                        "Done": { "checkbox": false },
+                        "Horizon": { "select": { "name": "Daily" } },
+                        "Status": { "select": { "name": "Open" } }
+                    }
+                });
+                self.pages.lock().unwrap().push(new_page.clone());
+                return Ok(serde_json::to_vec(&new_page).unwrap());
+            }
+            if method == "PATCH" && path.starts_with("/v1/pages/") {
+                self.patch_paths.lock().unwrap().push(path.to_string());
+                return Ok(b"{}".to_vec());
+            }
+            Ok(b"{}".to_vec())
+        }
+    }
+
+    fn seed_store_with_project(dt_dir: &std::path::Path) {
+        let mut store = yatd_core::LocalStore::load(dt_dir).unwrap();
+        let mut project = yatd_core::Project::new("ds-1", "YATD");
+        project.short_key = Some("yatd".into());
+        store.snapshot.settings.projects.push(project);
+        store.snapshot.root_page_id = Some("root-1".into());
+        store
+            .snapshot
+            .schema_versions
+            .insert("ds-1".into(), yatd_core::Schema::SCHEMA_VERSION);
+        store.save().unwrap();
+    }
+
+    async fn send_rpc(
+        cwc: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        req: &RpcRequest,
+    ) -> RpcMessage {
+        let line = format!("{}\n", serde_json::to_string(req).unwrap());
+        cwc.write_all(line.as_bytes()).await.unwrap();
+        let raw = timeout(Duration::from_secs(3), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    #[tokio::test]
+    async fn concurrent_create_flush_and_sync_creates_page_only_once() {
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let base = std::env::temp_dir().join(format!("yt-dup1-{short_id}"));
+        let cfg_dir = base.join("cfg");
+        let dt_dir = base.join("dt");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        seed_store_with_project(&dt_dir);
+
+        let transport = std::sync::Arc::new(SlowMockTransport::new(60));
+        let hub = DaemonHub::new_with_transport(cfg_dir, dt_dir, transport.clone()).unwrap();
+
+        let (c1, s1) = tokio::io::duplex(8192);
+        let (r1, w1) = tokio::io::split(s1);
+        hub.spawn_client(r1, w1);
+        let (cr1, mut cw1) = tokio::io::split(c1);
+        let mut lines1 = BufReader::new(cr1).lines();
+
+        let (c2, s2) = tokio::io::duplex(8192);
+        let (r2, w2) = tokio::io::split(s2);
+        hub.spawn_client(r2, w2);
+        let (cr2, mut cw2) = tokio::io::split(c2);
+        let mut lines2 = BufReader::new(cr2).lines();
+
+        let mut draft = yatd_core::TodoTask::new_draft("Single create test");
+        draft.project_id = Some("ds-1".into());
+        let create_resp = send_rpc(&mut cw1, &mut lines1, &RpcRequest::CreateTask { task: draft }).await;
+        assert!(matches!(create_resp, RpcMessage::Ok { task: Some(_), .. }));
+
+        // Immediately race Flush and Sync while background flush is in flight
+        let (flush_resp, sync_resp) = tokio::join!(
+            send_rpc(&mut cw1, &mut lines1, &RpcRequest::Flush),
+            send_rpc(&mut cw2, &mut lines2, &RpcRequest::Sync { force_full: false }),
+        );
+        assert!(matches!(flush_resp, RpcMessage::Ok { .. }));
+        match sync_resp {
+            RpcMessage::Ok {
+                snapshot: Some(s), ..
+            } => {
+                assert_eq!(s.pending_count, 0);
+                assert_eq!(s.open.len(), 1);
+                assert_eq!(s.open[0].id, "page-created-1");
+            }
+            other => panic!("unexpected sync response: {other:?}"),
+        }
+        assert_eq!(
+            transport
+                .post_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn followup_start_while_create_inflight_remaps_to_real_id() {
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let base = std::env::temp_dir().join(format!("yt-dup2-{short_id}"));
+        let cfg_dir = base.join("cfg");
+        let dt_dir = base.join("dt");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        seed_store_with_project(&dt_dir);
+
+        let transport = std::sync::Arc::new(SlowMockTransport::new(60));
+        let hub = DaemonHub::new_with_transport(cfg_dir, dt_dir, transport.clone()).unwrap();
+
+        let (c1, s1) = tokio::io::duplex(8192);
+        let (r1, w1) = tokio::io::split(s1);
+        hub.spawn_client(r1, w1);
+        let (cr1, mut cw1) = tokio::io::split(c1);
+        let mut lines1 = BufReader::new(cr1).lines();
+
+        let mut draft = yatd_core::TodoTask::new_draft("In-flight update test");
+        draft.project_id = Some("ds-1".into());
+        let local_id = match send_rpc(&mut cw1, &mut lines1, &RpcRequest::CreateTask { task: draft }).await {
+            RpcMessage::Ok { task: Some(t), .. } => t.id,
+            other => panic!("unexpected create response: {other:?}"),
+        };
+
+        // Wait briefly so background flush has copied the queue and is awaiting POST /v1/pages
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let start_resp = send_rpc(
+            &mut cw1,
+            &mut lines1,
+            &RpcRequest::StartTask {
+                task_id: local_id.clone(),
+            },
+        )
+        .await;
+        assert!(matches!(start_resp, RpcMessage::Ok { task: Some(_), .. }));
+
+        let flush_resp = send_rpc(&mut cw1, &mut lines1, &RpcRequest::Flush).await;
+        match flush_resp {
+            RpcMessage::Ok {
+                snapshot: Some(s), ..
+            } => {
+                assert_eq!(s.pending_count, 0);
+                assert_eq!(s.open.len(), 1);
+                assert_eq!(s.open[0].id, "page-created-1");
+                assert_eq!(s.open[0].status, yatd_core::TaskStatus::Started);
+            }
+            other => panic!("unexpected flush response: {other:?}"),
+        }
+
+        assert_eq!(
+            transport
+                .post_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let patches = transport.patch_paths.lock().unwrap().clone();
+        assert_eq!(patches, vec!["/v1/pages/page-created-1"]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn sync_flushing_queued_create_does_not_requeue_on_subsequent_flush() {
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let base = std::env::temp_dir().join(format!("yt-dup3-{short_id}"));
+        let cfg_dir = base.join("cfg");
+        let dt_dir = base.join("dt");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        seed_store_with_project(&dt_dir);
+
+        // Pre-populate queue on disk before starting DaemonHub
+        {
+            let mut store = yatd_core::LocalStore::load(&dt_dir).unwrap();
+            let mut draft = yatd_core::TodoTask::new_draft("Prequeued task");
+            draft.project_id = Some("ds-1".into());
+            store.enqueue_create(draft);
+        }
+
+        let transport = std::sync::Arc::new(SlowMockTransport::new(10));
+        let hub = DaemonHub::new_with_transport(cfg_dir, dt_dir, transport.clone()).unwrap();
+
+        let (c1, s1) = tokio::io::duplex(8192);
+        let (r1, w1) = tokio::io::split(s1);
+        hub.spawn_client(r1, w1);
+        let (cr1, mut cw1) = tokio::io::split(c1);
+        let mut lines1 = BufReader::new(cr1).lines();
+
+        let sync1 = send_rpc(&mut cw1, &mut lines1, &RpcRequest::Sync { force_full: false }).await;
+        match sync1 {
+            RpcMessage::Ok {
+                snapshot: Some(s), ..
+            } => assert_eq!(s.pending_count, 0),
+            other => panic!("unexpected sync1: {other:?}"),
+        }
+
+        let flush_resp = send_rpc(&mut cw1, &mut lines1, &RpcRequest::Flush).await;
+        assert!(matches!(flush_resp, RpcMessage::Ok { .. }));
+
+        let sync2 = send_rpc(&mut cw1, &mut lines1, &RpcRequest::Sync { force_full: false }).await;
+        match sync2 {
+            RpcMessage::Ok {
+                snapshot: Some(s), ..
+            } => {
+                assert_eq!(s.pending_count, 0);
+                assert_eq!(s.open.len(), 1);
+            }
+            other => panic!("unexpected sync2: {other:?}"),
+        }
+
+        assert_eq!(
+            transport
+                .post_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

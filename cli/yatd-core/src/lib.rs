@@ -17,7 +17,7 @@ pub use models::{
 pub use notion::{NotionHttp, NotionSettingsDocument, NotionSource, NotionTransport, NtnCli};
 pub use planner::{active_project_ids, Bucket, Planner};
 pub use quick_add::QuickAdd;
-pub use store::{LocalStore, QueuedMutation, StoreSnapshot, SyncEngine};
+pub use store::{FlushReport, LocalStore, QueuedMutation, StoreSnapshot, SyncEngine};
 
 #[cfg(test)]
 mod tests {

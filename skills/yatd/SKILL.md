@@ -1,6 +1,6 @@
 ---
 name: yatd
-description: Manage and automatically synchronize YATD (Yet Another ToDo) tasks with the user's shared Notion task database using the `yatd` CLI. Use whenever creating, starting, updating, or completing a substantial work/coding task so progress stays synced in YATD, as well as when explicitly asked to list, inspect, create, slice, update, sync, or delete tasks.
+description: Manage and automatically synchronize YATD (Yet Another ToDo) tasks with the user's shared Notion task database using the `yatd` CLI. Check `yatd context --json` first: when the current repo has a bound project library, track both questions/Q&A and short or long tasks; when no project is bound, track only actionable tasks and skip Q&A completely. Always update/complete tracked tasks via `yatd done` or `yatd status` when finished.
 ---
 
 # YATD CLI Skill
@@ -20,16 +20,16 @@ yatd auth status
 
 ## Automatic Agent Task Sync
 
-When acting as an autonomous coding or task agent on substantial, actionable work (feature implementation, bug fixes, refactors, research deliverables, multi-step operations), keep YATD synchronized automatically only when allowed by the configured project scope:
+Always check `yatd context --json` before starting work and apply this exact policy based on whether the current repository has a bound YATD project task library (`hasProjectLibrary`):
 
-- **Check project binding & sync policy first:** Run `yatd context --json`. If `shouldAutoSync` is `false` (for example, `agentSyncScope` is `bound-project` and the current directory has no associated YATD project task library), **skip automatic YATD task creation and management completely** unless the user explicitly asks to add/manage a YATD task.
-- **Skip trivial / small work:** Even inside a bound project, only track substantial multi-step work. Do not create tasks for trivial Q&A, pure explanations, quick one-line edits, or simple commands (such as `git commit`).
+- **Bound project (`hasProjectLibrary: true`):** Always track **both questions/Q&A/investigations and short or long tasks** in the bound project library (skip only trivial mechanical commands such as a standalone `git commit`).
+- **Unbound directory (`hasProjectLibrary: false`):** Track **only actionable task types** (feature work, bug fixes, refactors, multi-step deliverables — falls back to `Global` when `agentSyncScope` is `all`, or skips when `agentSyncScope` is `bound-project` unless explicitly targeted with `-g`/`-P`/`-p`). For **Q&A / questions / pure explanations / read-only lookups**, do **not** associate or create/track any task.
 - **Avoid duplicates:** Check current tasks first (prefer `yatd ls -p . --done --sync --json` when bound, or `yatd ls --all --done --sync --json`) and reuse an existing matching task ID instead of creating a duplicate. If the lookup fails, do not blindly add another task. After an ambiguous write failure, check the existing task and pending sync before retrying.
 - **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects a bound git repo project; with `agent_sync_scope = "bound-project"`, agent-linked adds outside a bound project will fail safely instead of polluting `Global`). When starting execution, run `yatd start <ID> --wait --json` to set status `Started` and record the `Started` timestamp.
 - **Link your agent session & machine:** Pass `--agent <agent> --session <conversation-or-thread-id> [--model <model>]` on `add`, `start`, or `sub` — or run `yatd attach <ID> --agent <agent> --session <id> [--model <model>] --wait --json` whenever an agent joins or works on an existing task. `machine` is auto-populated from `YATD_MACHINE`, `config.toml`, or the OS hostname (and multiple agents/machines can be attached to the same task; `--thread` aliases `--session`, and `CODEX_THREAD_ID` / `CLAUDE_SESSION_ID` / `GROK_SESSION_ID` / `YATD_*` env vars are detected automatically when present).
 - **On subtasks & confirmation items:** When working on a large requirement that spawns subtasks or items needing user confirmation, create subtasks under the parent task with `yatd sub <PARENT_ID> "<title>" --wait --json` (or `yatd sub <PARENT_ID> "<title>" --status review --note "<what to confirm>" --wait --json` to surface it in **Needs Me**). Both `sub` and `subtask` alias `slice` and work on any Daily or Long-term parent.
 - **On blocked / review:** Update status with `yatd status <ID> blocked --note "<reason>" --wait --json` or `yatd status <ID> review --note "<summary>" --wait --json`.
-- **On completion:** Once verified and done, run `yatd done <ID> --wait --json` to mark the task `Done` and record `Finished` in Notion.
+- **On completion (required before finishing):** Always update the tracked task or bound-project question before ending the turn — run `yatd done <ID> --wait --json` once answered/verified so `Done` and `Finished` sync to Notion, or `yatd status <ID> blocked|review --note "<summary>" --wait --json` if user input or follow-up is still needed.
 - **Sandbox execution:** `yatd` connects to the host daemon (`~/.yatd/ipc.sock`) and local YATD data dir (`~/Library/Application Support/yatd` on macOS). When running inside a sandboxed agent (Codex, Antigravity, etc.), execute `yatd` outside the sandbox (escalated/host permissions) so IPC and Notion sync succeed.
 - **Fail gracefully:** If `yatd` is unavailable, unauthenticated, or offline, warn briefly and continue the user's work without blocking.
 

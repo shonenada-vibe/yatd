@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from "electron";
 
 import type {
+  AgentSession,
   DaemonConnectionState,
   ProjectKind,
   QuickAddPayload,
@@ -21,6 +22,10 @@ const api: YatdBridge = {
   startTask: (taskId: string) => ipcRenderer.invoke("yatd:startTask", taskId),
   sliceTask: (parentId: string, title: string, options?: SubtaskOptions) =>
     ipcRenderer.invoke("yatd:sliceTask", parentId, title, options),
+  attachAgent: (taskId: string, session: AgentSession) =>
+    ipcRenderer.invoke("yatd:attachAgent", taskId, session),
+  detachAgent: (taskId: string, filter: { sessionId?: string; agent?: string }) =>
+    ipcRenderer.invoke("yatd:detachAgent", taskId, filter),
   carryOver: (taskId: string) => ipcRenderer.invoke("yatd:carryOver", taskId),
   trashTask: (taskId: string) => ipcRenderer.invoke("yatd:trashTask", taskId),
   authStatus: () => ipcRenderer.invoke("yatd:authStatus"),

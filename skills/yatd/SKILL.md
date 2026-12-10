@@ -24,6 +24,7 @@ When acting as an autonomous coding or task agent on substantial, actionable wor
 
 - **Avoid duplicates:** Check current tasks first with `yatd ls --all --done --sync --json` and reuse an existing matching task ID instead of creating a duplicate. If the lookup fails, do not blindly add another task. After an ambiguous write failure, check the existing task and pending sync before retrying.
 - **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects a bound git repo project and gracefully falls back to `Global`/default if unbound; do not pass `-p .` unless the repo is known to be bound). When starting execution, run `yatd start <ID> --wait --json` to set status `Started` and record the `Started` timestamp.
+- **Link your agent session & machine:** Pass `--agent <agent> --session <conversation-or-thread-id> [--model <model>]` on `add`, `start`, or `sub` — or run `yatd attach <ID> --agent <agent> --session <id> [--model <model>] --wait --json` whenever an agent joins or works on an existing task. `machine` is auto-populated from `YATD_MACHINE`, `config.toml`, or the OS hostname (and multiple agents/machines can be attached to the same task; `--thread` aliases `--session`, and `CODEX_THREAD_ID` / `CLAUDE_SESSION_ID` / `GROK_SESSION_ID` / `YATD_*` env vars are detected automatically when present).
 - **On subtasks & confirmation items:** When working on a large requirement that spawns subtasks or items needing user confirmation, create subtasks under the parent task with `yatd sub <PARENT_ID> "<title>" --wait --json` (or `yatd sub <PARENT_ID> "<title>" --status review --note "<what to confirm>" --wait --json` to surface it in **Needs Me**). Both `sub` and `subtask` alias `slice` and work on any Daily or Long-term parent.
 - **On blocked / review:** Update status with `yatd status <ID> blocked --note "<reason>" --wait --json` or `yatd status <ID> review --note "<summary>" --wait --json`.
 - **On completion:** Once verified and done, run `yatd done <ID> --wait --json` to mark the task `Done` and record `Finished` in Notion.
@@ -42,7 +43,9 @@ yatd ls --needs-me --json              # Blocked, Review, or Overdue tasks
 yatd ls --global --json                # Global minor reminders
 yatd ls --personal --json              # Personal minor reminders
 yatd ls -p <project> --json            # Specific project (name, ID, or "." for git repo)
-yatd show <ID> --sync --json           # Full task details, parent, and child slices
+yatd ls --agent codex --json           # Filter by linked agent name
+yatd ls --machine mac-mini --json      # Filter by linked machine hostname
+yatd show <ID> --sync --json           # Full task details, linked agent sessions, parent, and child slices
 yatd projects list --json              # List available projects and short keys
 ```
 
@@ -79,6 +82,8 @@ yatd status <ID> review --wait --json
 yatd start <ID> --wait --json
 yatd done <ID> --wait --json
 yatd reopen <ID> --wait --json
+yatd attach <ID> --agent antigravity-cli --session <CONVERSATION_ID> --model gemini-2.5-pro --wait --json
+yatd detach <ID> --session <CONVERSATION_ID> --wait --json
 yatd edit <ID> --title "New title" --priority high --horizon daily --due 2026-12-10 --wait --json
 yatd note <ID> "Updated context" --wait --json
 yatd carry-over <ID> --wait --json
@@ -98,13 +103,14 @@ yatd rm <ID> --wait --json
 ```sh
 yatd sync --json                       # delta sync with Notion
 yatd sync --full --json                # full reconcile across all Notion databases
-yatd config show --json                # inspect masked auth mode, pollSeconds, dayStartHour
+yatd config show --json                # inspect masked auth mode, pollSeconds, dayStartHour, resolvedMachine
 yatd config set --poll-seconds 15      # tune daemon background sync interval (min 5s)
+yatd config set --machine mac-mini     # override auto-detected OS hostname ("auto" resets)
 ```
 
 ## 7. Guardrails
 
 - Always use `--json` when reading or updating tasks from an agent.
-- Always use `--wait` on mutating commands (`add`, `slice`, `status`, `start`, `done`, `reopen`, `edit`, `note`, `carry-over`, `rm`) on headless or ephemeral machines so changes reach Notion immediately instead of sitting only in the local queue.
+- Always use `--wait` on mutating commands (`add`, `slice`, `status`, `start`, `attach`, `detach`, `done`, `reopen`, `edit`, `note`, `carry-over`, `rm`) on headless or ephemeral machines so changes reach Notion immediately instead of sitting only in the local queue.
 - Never leak or print Notion tokens (`config.toml` or `YATD_NOTION_TOKEN`).
 - Verify task IDs with `yatd ls` or `yatd show` before calling `yatd rm`.

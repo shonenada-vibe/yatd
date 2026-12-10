@@ -6,10 +6,10 @@ use chrono::{Local, NaiveDate, Utc};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
 use yatd_core::{
-    config_dir, data_dir, detect_repo, match_project_for_repo, resolve_auth, ConnectionMode,
-    Horizon, LocalConfig, LocalStore, NotionSource, Planner, Priority, Project, ProjectKind,
-    QuickAdd, ResolvedAuth, StoreSnapshot, SyncEngine, TaskChange, TaskDate, TaskStatus,
-    TodoTask,
+    config_dir, data_dir, detect_repo, match_project_for_repo, resolve_auth, resolve_machine_name,
+    AgentSession, ConnectionMode, Horizon, LocalConfig, LocalStore, NotionSource, Planner,
+    Priority, Project, ProjectKind, QuickAdd, ResolvedAuth, StoreSnapshot, SyncEngine, TaskChange,
+    TaskDate, TaskStatus, TodoTask,
 };
 
 use crate::ipc::{build_transport, DaemonClient, RpcMessage, RpcRequest};
@@ -61,6 +61,14 @@ pub struct LsArgs {
     #[arg(long)]
     pub duplicates: bool,
 
+    /// Show only tasks associated with this agent name
+    #[arg(long)]
+    pub agent: Option<String>,
+
+    /// Show only tasks associated with this machine name
+    #[arg(long)]
+    pub machine: Option<String>,
+
     /// Sync with Notion before listing
     #[arg(long)]
     pub sync: bool,
@@ -72,6 +80,84 @@ pub struct LsArgs {
     /// Bypass daemon and read local cache directly
     #[arg(long)]
     pub no_daemon: bool,
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub struct AgentLinkFlags {
+    /// Agent name (e.g., antigravity-cli, codex, claude, grok)
+    #[arg(long)]
+    pub agent: Option<String>,
+
+    /// Conversation or thread ID
+    #[arg(long, visible_alias = "thread")]
+    pub session: Option<String>,
+
+    /// Machine name override (defaults to YATD_MACHINE, config, or OS hostname)
+    #[arg(long)]
+    pub machine: Option<String>,
+
+    /// Model name/identifier (e.g., gemini-2.5-pro, gpt-5)
+    #[arg(long)]
+    pub model: Option<String>,
+}
+
+impl AgentLinkFlags {
+    pub fn resolve_session(
+        &self,
+        cfg: &LocalConfig,
+        require_explicit: bool,
+    ) -> Result<Option<AgentSession>> {
+        let non_empty = |v: Option<&str>| {
+            v.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
+        let env_non_empty = |key: &str| std::env::var(key).ok().and_then(|s| non_empty(Some(&s)));
+
+        let inferred_from_env = || -> Option<(&'static str, String)> {
+            if let Some(id) = env_non_empty("CODEX_THREAD_ID") {
+                return Some(("codex", id));
+            }
+            if let Some(id) = env_non_empty("CLAUDE_SESSION_ID") {
+                return Some(("claude", id));
+            }
+            if let Some(id) = env_non_empty("GROK_SESSION_ID") {
+                return Some(("grok", id));
+            }
+            None
+        };
+
+        let explicit_agent = non_empty(self.agent.as_deref());
+        let explicit_session = non_empty(self.session.as_deref());
+        let explicit_flag_given = explicit_agent.is_some() || explicit_session.is_some();
+
+        let env_pair = inferred_from_env();
+        let agent = explicit_agent
+            .or_else(|| env_non_empty("YATD_AGENT"))
+            .or_else(|| env_pair.as_ref().map(|(a, _)| (*a).to_string()));
+        let session = explicit_session
+            .or_else(|| env_non_empty("YATD_SESSION_ID"))
+            .or_else(|| env_pair.map(|(_, id)| id));
+
+        if (require_explicit || explicit_flag_given) && (agent.is_none() || session.is_none()) {
+            return Err(anyhow!(
+                "Both --agent and --session (or --thread) are required to link an agent session"
+            ));
+        }
+
+        let (Some(agent), Some(session)) = (agent, session) else {
+            return Ok(None);
+        };
+
+        let machine = non_empty(self.machine.as_deref()).or_else(|| resolve_machine_name(cfg));
+        let model = non_empty(self.model.as_deref()).or_else(|| env_non_empty("YATD_MODEL"));
+        Ok(AgentSession::normalized(
+            &agent,
+            &session,
+            machine.as_deref(),
+            model.as_deref(),
+        ))
+    }
 }
 
 #[derive(Args, Debug)]
@@ -107,6 +193,9 @@ pub struct AddArgs {
     #[arg(short, long)]
     pub notes: Option<String>,
 
+    #[command(flatten)]
+    pub link: AgentLinkFlags,
+
     /// Flush change to Notion before exiting (also enabled by YATD_WAIT=1)
     #[arg(short, long)]
     pub wait: bool,
@@ -128,6 +217,50 @@ pub struct SliceArgs {
     /// Optional notes / confirmation details
     #[arg(short, long)]
     pub note: Option<String>,
+    #[command(flatten)]
+    pub link: AgentLinkFlags,
+    /// Flush change to Notion before exiting (also enabled by YATD_WAIT=1)
+    #[arg(short, long)]
+    pub wait: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct StartArgs {
+    pub id: String,
+    #[command(flatten)]
+    pub link: AgentLinkFlags,
+    /// Flush change to Notion before exiting (also enabled by YATD_WAIT=1)
+    #[arg(short, long)]
+    pub wait: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct AttachArgs {
+    /// Task ID (short ID, hex prefix, or full UUID)
+    pub id: String,
+    #[command(flatten)]
+    pub link: AgentLinkFlags,
+    /// Flush change to Notion before exiting (also enabled by YATD_WAIT=1)
+    #[arg(short, long)]
+    pub wait: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct DetachArgs {
+    /// Task ID (short ID, hex prefix, or full UUID)
+    pub id: String,
+    /// Detach entries matching this conversation or thread ID
+    #[arg(long, visible_alias = "thread")]
+    pub session: Option<String>,
+    /// Detach entries matching this agent name
+    #[arg(long)]
+    pub agent: Option<String>,
     /// Flush change to Notion before exiting (also enabled by YATD_WAIT=1)
     #[arg(short, long)]
     pub wait: bool,
@@ -238,6 +371,9 @@ pub enum ConfigCommand {
         /// Logical day start hour (0-23)
         #[arg(long)]
         day_start_hour: Option<i32>,
+        /// Override local machine name (use "auto" to reset to OS hostname)
+        #[arg(long)]
+        machine: Option<String>,
     },
 }
 
@@ -297,6 +433,7 @@ struct LsJsonRow<'a> {
     date: Option<String>,
     parent_id: Option<&'a str>,
     notes: Option<&'a str>,
+    agent_sessions: &'a [AgentSession],
     child_done: usize,
     child_total: usize,
 }
@@ -394,7 +531,27 @@ pub async fn cmd_ls(args: LsArgs) -> Result<()> {
             }
             if args.needs_me {
                 let overdue = planner.bucket(t, now) == Some(yatd_core::Bucket::Overdue);
-                return t.status.needs_attention() || overdue;
+                if !(t.status.needs_attention() || overdue) {
+                    return false;
+                }
+            }
+            if let Some(ref ag) = args.agent {
+                if !t
+                    .agent_sessions
+                    .iter()
+                    .any(|s| s.agent.eq_ignore_ascii_case(ag.trim()))
+                {
+                    return false;
+                }
+            }
+            if let Some(ref m) = args.machine {
+                if !t.agent_sessions.iter().any(|s| {
+                    s.machine
+                        .as_deref()
+                        .is_some_and(|sm| sm.eq_ignore_ascii_case(m.trim()))
+                }) {
+                    return false;
+                }
             }
             true
         })
@@ -444,6 +601,7 @@ pub async fn cmd_ls(args: LsArgs) -> Result<()> {
                         .map(|d| yatd_core::coding::format_date_string(d.start, d.has_time)),
                     parent_id: t.parent_id.as_deref(),
                     notes: t.notes.as_deref(),
+                    agent_sessions: &t.agent_sessions,
                     child_done: cd,
                     child_total: ct,
                 }
@@ -490,9 +648,10 @@ pub async fn cmd_ls(args: LsArgs) -> Result<()> {
             .get(&t.id)
             .map(|(d, tot)| format!(" [{d}/{tot}]"))
             .unwrap_or_default();
+        let agent_tag = format_agent_summary(t);
         let mark = if t.done { "✓" } else { "○" };
         println!(
-            "{indent}{mark} {:<8} [{hz}] {:<7} {pri} {:<12} {}{prog}{parent_tag}",
+            "{indent}{mark} {:<8} [{hz}] {:<7} {pri} {:<12} {}{prog}{parent_tag}{agent_tag}",
             t.display_id(),
             t.status.as_str(),
             proj,
@@ -640,6 +799,10 @@ pub async fn cmd_add(args: AddArgs) -> Result<()> {
             .unwrap_or_else(|| pid.clone());
         draft.parent_id = Some(resolved_pid);
     }
+    let cfg = LocalConfig::load(&config_dir()).unwrap_or_default();
+    if let Some(sess) = args.link.resolve_session(&cfg, false)? {
+        draft.upsert_agent_session(sess);
+    }
     if let Some(ref notes) = args.notes {
         draft.notes = Some(notes.clone());
     }
@@ -707,6 +870,8 @@ pub async fn cmd_slice(args: SliceArgs) -> Result<()> {
     if title.trim().is_empty() {
         return Err(anyhow!("Provide a title for the subtask"));
     }
+    let cfg = LocalConfig::load(&config_dir()).unwrap_or_default();
+    let session = args.link.resolve_session(&cfg, false)?;
     let status = match args.status {
         Some(ref raw) => Some(TaskStatus::from_str_opt(raw).ok_or_else(|| {
             anyhow!(
@@ -723,6 +888,7 @@ pub async fn cmd_slice(args: SliceArgs) -> Result<()> {
             title,
             status,
             notes: args.note,
+            session,
         })
         .await?
     {
@@ -865,11 +1031,16 @@ pub async fn cmd_reopen(args: TaskIdArgs) -> Result<()> {
     Ok(())
 }
 
-pub async fn cmd_start(args: TaskIdArgs) -> Result<()> {
+pub async fn cmd_start(args: StartArgs) -> Result<()> {
+    let cfg = LocalConfig::load(&config_dir()).unwrap_or_default();
+    let session = args.link.resolve_session(&cfg, false)?;
     let client = DaemonClient::default_dir();
     client.ensure_running().await?;
     match client
-        .request(&RpcRequest::StartTask { task_id: args.id })
+        .request(&RpcRequest::StartTask {
+            task_id: args.id,
+            session,
+        })
         .await?
     {
         RpcMessage::Ok { task: Some(t), .. } => {
@@ -878,6 +1049,74 @@ pub async fn cmd_start(args: TaskIdArgs) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&t)?);
             } else {
                 println!("Started [{}] {}", t.display_id(), t.title);
+            }
+        }
+        RpcMessage::Err { error } => return Err(anyhow!(error)),
+        _ => {}
+    }
+    Ok(())
+}
+
+pub async fn cmd_attach(args: AttachArgs) -> Result<()> {
+    let cfg = LocalConfig::load(&config_dir()).unwrap_or_default();
+    let session = args
+        .link
+        .resolve_session(&cfg, true)?
+        .ok_or_else(|| anyhow!("Both --agent and --session (or --thread) are required"))?;
+    let client = DaemonClient::default_dir();
+    client.ensure_running().await?;
+    match client
+        .request(&RpcRequest::AttachAgent {
+            task_id: args.id,
+            session,
+        })
+        .await?
+    {
+        RpcMessage::Ok { task: Some(t), .. } => {
+            maybe_flush_after_write(&client, args.wait).await?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&t)?);
+            } else {
+                println!(
+                    "Attached session to [{}] {} ({} linked)",
+                    t.display_id(),
+                    t.title,
+                    t.agent_sessions.len()
+                );
+            }
+        }
+        RpcMessage::Err { error } => return Err(anyhow!(error)),
+        _ => {}
+    }
+    Ok(())
+}
+
+pub async fn cmd_detach(args: DetachArgs) -> Result<()> {
+    let has_sid = args.session.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let has_ag = args.agent.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if !has_sid && !has_ag {
+        return Err(anyhow!("Specify --session (or --thread) and/or --agent"));
+    }
+    let client = DaemonClient::default_dir();
+    client.ensure_running().await?;
+    match client
+        .request(&RpcRequest::DetachAgent {
+            task_id: args.id,
+            session_id: args.session,
+            agent: args.agent,
+        })
+        .await?
+    {
+        RpcMessage::Ok { task: Some(t), .. } => {
+            maybe_flush_after_write(&client, args.wait).await?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&t)?);
+            } else {
+                println!(
+                    "Detached matching session(s) from [{}] ({} remaining)",
+                    t.display_id(),
+                    t.agent_sessions.len()
+                );
             }
         }
         RpcMessage::Err { error } => return Err(anyhow!(error)),
@@ -1007,6 +1246,19 @@ pub async fn cmd_show(args: ShowArgs) -> Result<()> {
         for c in &children {
             let mark = if c.done { "✓" } else { "○" };
             println!("  {mark} [{}] {} ({})", c.display_id(), c.title, c.status.as_str());
+        }
+    }
+    if !task.agent_sessions.is_empty() {
+        println!("Agents:   {}", task.agent_sessions.len());
+        for s in &task.agent_sessions {
+            let mut details = vec![format!("agent={}", s.agent), format!("session={}", s.session_id)];
+            if let Some(ref model) = s.model {
+                details.push(format!("model={model}"));
+            }
+            if let Some(ref machine) = s.machine {
+                details.push(format!("machine={machine}"));
+            }
+            println!("  • {}", details.join("  "));
         }
     }
     if let Some(ref notes) = task.notes {
@@ -1354,6 +1606,7 @@ pub async fn cmd_config(cmd: ConfigCommand) -> Result<()> {
                 Some(ResolvedAuth::NtnCli(_)) => "ntn",
                 None => "none",
             };
+            let resolved_machine = resolve_machine_name(&cfg);
             if json {
                 let payload = serde_json::json!({
                     "configDir": dir.display().to_string(),
@@ -1362,6 +1615,8 @@ pub async fn cmd_config(cmd: ConfigCommand) -> Result<()> {
                     "maskedToken": cfg.masked_token(),
                     "pollSeconds": cfg.poll_seconds,
                     "dayStartHour": cfg.day_start_hour,
+                    "machineName": cfg.machine_name,
+                    "resolvedMachine": resolved_machine,
                     "rootPageId": cfg.root_page_id,
                 });
                 println!("{}", serde_json::to_string_pretty(&payload)?);
@@ -1373,6 +1628,12 @@ pub async fn cmd_config(cmd: ConfigCommand) -> Result<()> {
                 }
                 println!("Poll seconds:   {}s", cfg.poll_seconds);
                 println!("Day start hour: {:02}:00", cfg.day_start_hour);
+                let machine_display = match (&cfg.machine_name, &resolved_machine) {
+                    (Some(ov), _) => format!("{ov} (override)"),
+                    (None, Some(auto)) => format!("{auto} (hostname)"),
+                    (None, None) => "-".into(),
+                };
+                println!("Machine:        {machine_display}");
                 if let Some(ref root) = cfg.root_page_id {
                     println!("Root page ID:   {root}");
                 }
@@ -1381,9 +1642,12 @@ pub async fn cmd_config(cmd: ConfigCommand) -> Result<()> {
         ConfigCommand::Set {
             poll_seconds,
             day_start_hour,
+            machine,
         } => {
-            if poll_seconds.is_none() && day_start_hour.is_none() {
-                return Err(anyhow!("Specify --poll-seconds and/or --day-start-hour"));
+            if poll_seconds.is_none() && day_start_hour.is_none() && machine.is_none() {
+                return Err(anyhow!(
+                    "Specify --poll-seconds, --day-start-hour, and/or --machine"
+                ));
             }
             if let Some(dsh) = day_start_hour {
                 if !(0..=23).contains(&dsh) {
@@ -1396,14 +1660,17 @@ pub async fn cmd_config(cmd: ConfigCommand) -> Result<()> {
                     .request(&RpcRequest::SetConfig {
                         poll_seconds,
                         day_start_hour,
+                        machine_name: machine.clone(),
                     })
                     .await?
                 {
                     RpcMessage::Ok { .. } => {
                         let cfg = LocalConfig::load(&dir)?;
                         println!(
-                            "Updated config (poll_seconds={}s, day_start_hour={:02}:00)",
-                            cfg.poll_seconds, cfg.day_start_hour
+                            "Updated config (poll_seconds={}s, day_start_hour={:02}:00, machine={})",
+                            cfg.poll_seconds,
+                            cfg.day_start_hour,
+                            resolve_machine_name(&cfg).as_deref().unwrap_or("-")
                         );
                         return Ok(());
                     }
@@ -1418,14 +1685,47 @@ pub async fn cmd_config(cmd: ConfigCommand) -> Result<()> {
             if let Some(dsh) = day_start_hour {
                 cfg.day_start_hour = dsh;
             }
+            if let Some(ref m) = machine {
+                let trimmed = m.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                    cfg.machine_name = None;
+                } else {
+                    cfg.machine_name = Some(trimmed.to_string());
+                }
+            }
             cfg.save(&dir)?;
             println!(
-                "Updated config (poll_seconds={}s, day_start_hour={:02}:00)",
-                cfg.poll_seconds, cfg.day_start_hour
+                "Updated config (poll_seconds={}s, day_start_hour={:02}:00, machine={})",
+                cfg.poll_seconds,
+                cfg.day_start_hour,
+                resolve_machine_name(&cfg).as_deref().unwrap_or("-")
             );
         }
     }
     Ok(())
+}
+
+fn format_agent_summary(task: &TodoTask) -> String {
+    if task.agent_sessions.is_empty() {
+        return String::new();
+    }
+    let agents = task.unique_agents();
+    let machines = task.unique_machines();
+    let agent_part = if agents.len() > 2 {
+        format!("{},+{}", agents[0], agents.len() - 1)
+    } else {
+        agents.join(",")
+    };
+    if machines.is_empty() {
+        format!(" [{agent_part}]")
+    } else {
+        let machine_part = if machines.len() > 1 {
+            format!("{}+{}", machines[0], machines.len() - 1)
+        } else {
+            machines[0].clone()
+        };
+        format!(" [{agent_part}@{machine_part}]")
+    }
 }
 
 pub fn format_time_short(dt: chrono::DateTime<Utc>) -> String {

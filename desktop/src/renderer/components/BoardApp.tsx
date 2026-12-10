@@ -811,8 +811,11 @@ export function BoardApp() {
         <TaskInspector
           task={selectedTask}
           allTasks={allTasks}
+          defaultMachine={store.resolvedMachine}
           onSelectTask={(id) => setSelectedTaskId(id)}
           onAddSubtask={store.sliceTask}
+          onAttachAgent={store.attachAgent}
+          onDetachAgent={store.detachAgent}
           onToggleDone={(t) =>
             t.done ? void store.reopenTask(t.id) : void store.completeTask(t.id)
           }

@@ -1,4 +1,5 @@
 import {
+  Bot,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -14,6 +15,7 @@ import {
   displayTaskId,
   formatShortTime,
   statusCycleNext,
+  summarizeAgentSessions,
   taskBucket,
 } from "../lib/tasks";
 import type { Project, TaskStatus, TodoTask } from "../types";
@@ -59,6 +61,7 @@ export function TaskRow({
 }: TaskRowProps) {
   const bucket = taskBucket(task, new Date(), dayStartHour);
   const canStart = !task.done && task.repeat == null && !task.startedAt;
+  const agentSummary = summarizeAgentSessions(task.agentSessions);
   const priClass =
     task.priority === "High" ? "high" : task.priority === "Medium" ? "medium" : "";
 
@@ -148,6 +151,13 @@ export function TaskRow({
 
           {progress && progress.needsReview > 0 && (
             <span className="chip needs-confirm">{progress.needsReview} to confirm</span>
+          )}
+
+          {agentSummary && (
+            <span className="chip agent-chip" title={agentSummary.tooltip}>
+              <Bot size={11} />
+              {agentSummary.label}
+            </span>
           )}
         </div>
 

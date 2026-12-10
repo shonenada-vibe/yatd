@@ -190,6 +190,47 @@ impl TaskDate {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSession {
+    pub agent: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl AgentSession {
+    pub fn normalized(
+        agent: &str,
+        session_id: &str,
+        machine: Option<&str>,
+        model: Option<&str>,
+    ) -> Option<Self> {
+        let agent = agent.trim();
+        let session_id = session_id.trim();
+        if agent.is_empty() || session_id.is_empty() {
+            return None;
+        }
+        let clean_opt = |v: Option<&str>| {
+            v.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
+        Some(Self {
+            agent: agent.to_string(),
+            session_id: session_id.to_string(),
+            machine: clean_opt(machine),
+            model: clean_opt(model),
+        })
+    }
+
+    pub fn same_key(&self, other: &Self) -> bool {
+        self.agent.eq_ignore_ascii_case(&other.agent) && self.session_id == other.session_id
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TodoTask {
@@ -229,6 +270,8 @@ pub struct TodoTask {
     pub notes: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_sessions: Vec<AgentSession>,
 }
 
 impl TodoTask {
@@ -253,6 +296,7 @@ impl TodoTask {
             parent_id: None,
             notes: None,
             short_id: None,
+            agent_sessions: Vec::new(),
         }
     }
 
@@ -366,6 +410,62 @@ impl TodoTask {
         }
     }
 
+    pub fn upsert_agent_session(&mut self, session: AgentSession) -> bool {
+        let Some(incoming) = AgentSession::normalized(
+            &session.agent,
+            &session.session_id,
+            session.machine.as_deref(),
+            session.model.as_deref(),
+        ) else {
+            return false;
+        };
+        if let Some(existing) = self.agent_sessions.iter_mut().find(|s| s.same_key(&incoming)) {
+            let mut changed = false;
+            if incoming.machine.is_some() && existing.machine != incoming.machine {
+                existing.machine = incoming.machine;
+                changed = true;
+            }
+            if incoming.model.is_some() && existing.model != incoming.model {
+                existing.model = incoming.model;
+                changed = true;
+            }
+            return changed;
+        }
+        self.agent_sessions.push(incoming);
+        true
+    }
+
+    pub fn remove_agent_sessions(
+        &mut self,
+        session_id: Option<&str>,
+        agent: Option<&str>,
+    ) -> bool {
+        let sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+        let ag = agent.map(str::trim).filter(|s| !s.is_empty());
+        if sid.is_none() && ag.is_none() {
+            return false;
+        }
+        let before = self.agent_sessions.len();
+        self.agent_sessions.retain(|s| {
+            let matches_sid = sid.is_none_or(|id| s.session_id == id);
+            let matches_ag = ag.is_none_or(|a| s.agent.eq_ignore_ascii_case(a));
+            !(matches_sid && matches_ag)
+        });
+        self.agent_sessions.len() != before
+    }
+
+    pub fn unique_agents(&self) -> Vec<String> {
+        dedup_case_insensitive(self.agent_sessions.iter().map(|s| s.agent.as_str()))
+    }
+
+    pub fn unique_machines(&self) -> Vec<String> {
+        dedup_case_insensitive(
+            self.agent_sessions
+                .iter()
+                .filter_map(|s| s.machine.as_deref()),
+        )
+    }
+
     pub fn applying(&self, changes: &[TaskChange]) -> Self {
         let mut t = self.clone();
         for c in changes {
@@ -381,10 +481,28 @@ impl TodoTask {
                 TaskChange::Notes(n) => t.notes = n.clone(),
                 TaskChange::Title(title) => t.title = title.clone(),
                 TaskChange::Priority(p) => t.priority = *p,
+                TaskChange::AgentSessions(sessions) => t.agent_sessions = sessions.clone(),
             }
         }
         t
     }
+}
+
+fn dedup_case_insensitive<'a>(items: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+    for item in items {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if !seen.contains(&lower) {
+            seen.push(lower);
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -401,6 +519,7 @@ pub enum TaskChange {
     Notes(Option<String>),
     Title(String),
     Priority(Option<Priority>),
+    AgentSessions(Vec<AgentSession>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -582,8 +701,11 @@ impl Schema {
     pub const SHORT_ID: &'static str = "ID";
 
     pub const CREATE_OP_ID: &'static str = "YATD Creation ID";
+    pub const AGENT_SESSIONS: &'static str = "Agent Sessions";
+    pub const AGENTS: &'static str = "Agents";
+    pub const MACHINES: &'static str = "Machines";
 
-    pub const SCHEMA_VERSION: u32 = 3;
+    pub const SCHEMA_VERSION: u32 = 4;
 
     /// Properties added safely via `PATCH /v1/data_sources/{id}` to older YATD databases.
     pub fn added_properties() -> Vec<(&'static str, Value)> {
@@ -620,6 +742,9 @@ impl Schema {
             (Self::PARENT_ID, json!({ "rich_text": {} })),
             (Self::NOTES, json!({ "rich_text": {} })),
             (Self::CREATE_OP_ID, json!({ "rich_text": {} })),
+            (Self::AGENT_SESSIONS, json!({ "rich_text": {} })),
+            (Self::AGENTS, json!({ "multi_select": {} })),
+            (Self::MACHINES, json!({ "multi_select": {} })),
         ]
     }
 
@@ -687,7 +812,10 @@ impl Schema {
             },
             Self::PARENT_ID: { "rich_text": {} },
             Self::NOTES: { "rich_text": {} },
-            Self::CREATE_OP_ID: { "rich_text": {} }
+            Self::CREATE_OP_ID: { "rich_text": {} },
+            Self::AGENT_SESSIONS: { "rich_text": {} },
+            Self::AGENTS: { "multi_select": {} },
+            Self::MACHINES: { "multi_select": {} }
         });
 
         if let Some(prefix) = id_prefix {

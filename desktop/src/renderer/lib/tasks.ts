@@ -1,4 +1,4 @@
-import type { Priority, TaskStatus, TodoTask } from "../types";
+import type { AgentSession, Priority, TaskStatus, TodoTask } from "../types";
 
 export enum Bucket {
   NeedsAttention = 0,
@@ -316,4 +316,52 @@ export function formatTimeInputValue(iso?: string | null): string {
   const h = String(d.getHours()).padStart(2, "0");
   const m = String(d.getMinutes()).padStart(2, "0");
   return `${h}:${m}`;
+}
+
+export function summarizeAgentSessions(
+  sessions?: AgentSession[],
+): { label: string; tooltip: string } | null {
+  if (!sessions || sessions.length === 0) return null;
+
+  const unique = (values: Array<string | null | undefined>): string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const v of values) {
+      const trimmed = v?.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(trimmed);
+      }
+    }
+    return out;
+  };
+
+  const agents = unique(sessions.map((s) => s.agent));
+  const machines = unique(sessions.map((s) => s.machine));
+  const agentPart =
+    agents.length === 1
+      ? agents[0]
+      : agents.length === 2
+        ? `${agents[0]}, ${agents[1]}`
+        : `${agents[0]} +${agents.length - 1}`;
+  const machinePart =
+    machines.length === 0
+      ? ""
+      : machines.length === 1
+        ? ` · ${machines[0]}`
+        : ` · ${machines[0]} +${machines.length - 1}`;
+
+  const tooltip = sessions
+    .map((s) => {
+      const bits = [s.agent, s.model, s.machine, s.sessionId].filter(Boolean);
+      return bits.join(" · ");
+    })
+    .join("\n");
+
+  return {
+    label: `${agentPart}${machinePart}`,
+    tooltip,
+  };
 }

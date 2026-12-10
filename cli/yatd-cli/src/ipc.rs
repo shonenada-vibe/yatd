@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, Mutex};
 use yatd_core::{
-    resolve_auth, runtime_dir, ConnectionMode, FlushReport, Horizon, LocalConfig, LocalStore,
-    NotionHttp, NotionSource, NotionTransport, NtnCli, Planner, ProjectKind, QueuedMutation,
-    QuickAdd, ResolvedAuth, StoreSnapshot, SyncEngine, TaskChange, TaskDate, TaskStatus, TodoTask,
+    resolve_auth, resolve_machine_name, runtime_dir, AgentSession, ConnectionMode, FlushReport,
+    Horizon, LocalConfig, LocalStore, NotionHttp, NotionSource, NotionTransport, NtnCli, Planner,
+    ProjectKind, QueuedMutation, QuickAdd, ResolvedAuth, StoreSnapshot, SyncEngine, TaskChange,
+    TaskDate, TaskStatus, TodoTask,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +49,8 @@ pub enum RpcRequest {
     },
     StartTask {
         task_id: String,
+        #[serde(default)]
+        session: Option<AgentSession>,
     },
     SliceTask {
         parent_id: String,
@@ -56,6 +59,19 @@ pub enum RpcRequest {
         status: Option<TaskStatus>,
         #[serde(default)]
         notes: Option<String>,
+        #[serde(default)]
+        session: Option<AgentSession>,
+    },
+    AttachAgent {
+        task_id: String,
+        session: AgentSession,
+    },
+    DetachAgent {
+        task_id: String,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        agent: Option<String>,
     },
     CarryOver {
         task_id: String,
@@ -85,6 +101,8 @@ pub enum RpcRequest {
         poll_seconds: Option<u64>,
         #[serde(default)]
         day_start_hour: Option<i32>,
+        #[serde(default)]
+        machine_name: Option<String>,
     },
     Shutdown,
 }
@@ -554,9 +572,28 @@ fn config_json_payload(cfg: &LocalConfig, snap: &StoreSnapshot) -> String {
         "maskedToken": cfg.masked_token(),
         "pollSeconds": cfg.poll_seconds,
         "dayStartHour": cfg.day_start_hour,
+        "machineName": cfg.machine_name,
+        "resolvedMachine": resolve_machine_name(cfg),
         "rootPageId": cfg.root_page_id.as_ref().or(snap.root_page_id.as_ref()),
     })
     .to_string()
+}
+
+fn normalize_session_for_cfg(session: AgentSession, cfg: &LocalConfig) -> Option<AgentSession> {
+    let default_machine = resolve_machine_name(cfg);
+    let machine = session
+        .machine
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or(default_machine);
+    AgentSession::normalized(
+        &session.agent,
+        &session.session_id,
+        machine.as_deref(),
+        session.model.as_deref(),
+    )
 }
 
 async fn handle_connection<R, W>(
@@ -809,8 +846,10 @@ async fn dispatch_request(
                 message: None,
             }
         }
-        RpcRequest::StartTask { task_id } => {
+        RpcRequest::StartTask { task_id, session } => {
             let now = Utc::now();
+            let cfg = LocalConfig::load(cfg_dir).unwrap_or_default();
+            let normalized_session = session.and_then(|s| normalize_session_for_cfg(s, &cfg));
             let updated = {
                 let mut guard = state.lock().await;
                 let resolved_id = guard.resolve_id(&task_id);
@@ -819,7 +858,13 @@ async fn dispatch_request(
                         error: format!("Task not found: {task_id}"),
                     };
                 };
-                let changes = task.start_changes(now);
+                let mut changes = task.start_changes(now);
+                if let Some(sess) = normalized_session {
+                    let mut merged = task.clone();
+                    if merged.upsert_agent_session(sess) {
+                        changes.push(TaskChange::AgentSessions(merged.agent_sessions));
+                    }
+                }
                 let updated = if changes.is_empty() {
                     Some(task)
                 } else {
@@ -844,7 +889,10 @@ async fn dispatch_request(
             title,
             status,
             notes,
+            session,
         } => {
+            let cfg = LocalConfig::load(cfg_dir).unwrap_or_default();
+            let normalized_session = session.and_then(|s| normalize_session_for_cfg(s, &cfg));
             let created = {
                 let mut guard = state.lock().await;
                 let resolved_pid = guard.resolve_id(&parent_id);
@@ -871,6 +919,9 @@ async fn dispatch_request(
                 if let Some(note_text) = notes.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     draft.notes = Some(note_text.to_string());
                 }
+                if let Some(sess) = normalized_session {
+                    draft.upsert_agent_session(sess);
+                }
                 let created = guard.store.enqueue_create(draft);
                 let _ = tx.send(guard.store.snapshot.clone());
                 created
@@ -880,6 +931,85 @@ async fn dispatch_request(
             RpcMessage::Ok {
                 snapshot: Some(guard.store.snapshot.clone()),
                 task: Some(created),
+                message: None,
+            }
+        }
+        RpcRequest::AttachAgent { task_id, session } => {
+            let cfg = LocalConfig::load(cfg_dir).unwrap_or_default();
+            let Some(normalized) = normalize_session_for_cfg(session, &cfg) else {
+                return RpcMessage::Err {
+                    error: "Both agent and sessionId are required".into(),
+                };
+            };
+            let (updated, enqueued) = {
+                let mut guard = state.lock().await;
+                let resolved_id = guard.resolve_id(&task_id);
+                let Some(mut task) = guard.store.find_task_by_ref(&resolved_id) else {
+                    return RpcMessage::Err {
+                        error: format!("Task not found: {task_id}"),
+                    };
+                };
+                if task.upsert_agent_session(normalized) {
+                    let changes = vec![TaskChange::AgentSessions(task.agent_sessions.clone())];
+                    let inflight = guard.in_flight_creates.clone();
+                    let next = guard
+                        .store
+                        .enqueue_update_with_inflight(&task.id, changes, &inflight);
+                    let _ = tx.send(guard.store.snapshot.clone());
+                    (next, true)
+                } else {
+                    (Some(task), false)
+                }
+            };
+            if enqueued {
+                trigger_background_flush(state, sync_lock, tx, cfg_dir);
+            }
+            let guard = state.lock().await;
+            RpcMessage::Ok {
+                snapshot: Some(guard.store.snapshot.clone()),
+                task: updated,
+                message: None,
+            }
+        }
+        RpcRequest::DetachAgent {
+            task_id,
+            session_id,
+            agent,
+        } => {
+            let has_sid = session_id.as_deref().is_some_and(|s| !s.trim().is_empty());
+            let has_ag = agent.as_deref().is_some_and(|s| !s.trim().is_empty());
+            if !has_sid && !has_ag {
+                return RpcMessage::Err {
+                    error: "Specify sessionId and/or agent to detach".into(),
+                };
+            }
+            let (updated, enqueued) = {
+                let mut guard = state.lock().await;
+                let resolved_id = guard.resolve_id(&task_id);
+                let Some(mut task) = guard.store.find_task_by_ref(&resolved_id) else {
+                    return RpcMessage::Err {
+                        error: format!("Task not found: {task_id}"),
+                    };
+                };
+                if task.remove_agent_sessions(session_id.as_deref(), agent.as_deref()) {
+                    let changes = vec![TaskChange::AgentSessions(task.agent_sessions.clone())];
+                    let inflight = guard.in_flight_creates.clone();
+                    let next = guard
+                        .store
+                        .enqueue_update_with_inflight(&task.id, changes, &inflight);
+                    let _ = tx.send(guard.store.snapshot.clone());
+                    (next, true)
+                } else {
+                    (Some(task), false)
+                }
+            };
+            if enqueued {
+                trigger_background_flush(state, sync_lock, tx, cfg_dir);
+            }
+            let guard = state.lock().await;
+            RpcMessage::Ok {
+                snapshot: Some(guard.store.snapshot.clone()),
+                task: updated,
                 message: None,
             }
         }
@@ -1231,6 +1361,7 @@ async fn dispatch_request(
         RpcRequest::SetConfig {
             poll_seconds,
             day_start_hour,
+            machine_name,
         } => {
             if let Some(dsh) = day_start_hour {
                 if !(0..=23).contains(&dsh) {
@@ -1245,6 +1376,14 @@ async fn dispatch_request(
             }
             if let Some(dsh) = day_start_hour {
                 cfg.day_start_hour = dsh;
+            }
+            if let Some(ref m) = machine_name {
+                let trimmed = m.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                    cfg.machine_name = None;
+                } else {
+                    cfg.machine_name = Some(trimmed.to_string());
+                }
             }
             if let Err(e) = cfg.save(cfg_dir) {
                 return RpcMessage::Err {

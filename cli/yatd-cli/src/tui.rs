@@ -646,7 +646,15 @@ async fn handle_key(
         }
         KeyCode::Char('p') => {
             if let Some(t) = app.selected_task(rows) {
-                send_rpc(app, RpcRequest::StartTask { task_id: t.id }, client).await;
+                send_rpc(
+                    app,
+                    RpcRequest::StartTask {
+                        task_id: t.id,
+                        session: None,
+                    },
+                    client,
+                )
+                .await;
             }
         }
         KeyCode::Char('s') => {
@@ -810,6 +818,7 @@ async fn submit_input(
                     title: text,
                     status: None,
                     notes: None,
+                    session: None,
                 },
                 client,
             )
@@ -889,7 +898,7 @@ async fn send_rpc(app: &mut AppState, req: RpcRequest, client: Option<&DaemonCli
                     store.enqueue_update(&t.id, changes);
                 }
             }
-            RpcRequest::StartTask { task_id } => {
+            RpcRequest::StartTask { task_id, .. } => {
                 if let Some(t) = store.find_task_by_ref(&task_id) {
                     let changes = t.start_changes(Utc::now());
                     store.enqueue_update(&t.id, changes);

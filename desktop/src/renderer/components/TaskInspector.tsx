@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { CheckCircle2, Circle, ExternalLink, Trash2, X } from "lucide-react";
+import { Bot, Check, CheckCircle2, Circle, Copy, ExternalLink, Trash2, X } from "lucide-react";
 
 import {
   collectDescendantIds,
@@ -9,6 +9,7 @@ import {
   statusCycleNext,
 } from "../lib/tasks";
 import type {
+  AgentSession,
   Horizon,
   Priority,
   SubtaskOptions,
@@ -20,8 +21,14 @@ import type {
 interface TaskInspectorProps {
   task: TodoTask;
   allTasks: TodoTask[];
+  defaultMachine?: string | null;
   onSelectTask: (id: string) => void;
   onAddSubtask: (parentId: string, title: string, options?: SubtaskOptions) => Promise<void>;
+  onAttachAgent: (taskId: string, session: AgentSession) => Promise<void>;
+  onDetachAgent: (
+    taskId: string,
+    filter: { sessionId?: string; agent?: string },
+  ) => Promise<void>;
   onToggleDone: (task: TodoTask) => void;
   onStatusChange: (task: TodoTask, next: TaskStatus) => void;
   onClose: () => void;
@@ -34,8 +41,11 @@ const STATUSES: TaskStatus[] = ["Open", "Ready", "Started", "Blocked", "Review",
 export function TaskInspector({
   task,
   allTasks,
+  defaultMachine,
   onSelectTask,
   onAddSubtask,
+  onAttachAgent,
+  onDetachAgent,
   onToggleDone,
   onStatusChange,
   onClose,
@@ -53,6 +63,12 @@ export function TaskInspector({
   const [newSubtaskTitle, setNewSubtaskTitle] = useState("");
   const [newSubtaskReview, setNewSubtaskReview] = useState(false);
   const [addingSubtask, setAddingSubtask] = useState(false);
+  const [newAgentName, setNewAgentName] = useState("");
+  const [newSessionId, setNewSessionId] = useState("");
+  const [newModel, setNewModel] = useState("");
+  const [newMachine, setNewMachine] = useState(defaultMachine ?? "");
+  const [attachingAgent, setAttachingAgent] = useState(false);
+  const [copiedSessionKey, setCopiedSessionKey] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -66,7 +82,12 @@ export function TaskInspector({
     setNotes(task.notes ?? "");
     setNewSubtaskTitle("");
     setNewSubtaskReview(false);
-  }, [task]);
+    setNewAgentName("");
+    setNewSessionId("");
+    setNewModel("");
+    setNewMachine(defaultMachine ?? "");
+    setCopiedSessionKey(null);
+  }, [task, defaultMachine]);
 
   const parentCandidates = useMemo(() => {
     const blocked = collectDescendantIds(task.id, allTasks);
@@ -99,6 +120,37 @@ export function TaskInspector({
     } finally {
       setAddingSubtask(false);
     }
+  };
+
+  const handleAttachAgent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const agent = newAgentName.trim();
+    const sessionId = newSessionId.trim();
+    if (!agent || !sessionId) return;
+    setAttachingAgent(true);
+    try {
+      await onAttachAgent(task.id, {
+        agent,
+        sessionId,
+        machine: newMachine.trim() || null,
+        model: newModel.trim() || null,
+      });
+      setNewAgentName("");
+      setNewSessionId("");
+      setNewModel("");
+    } finally {
+      setAttachingAgent(false);
+    }
+  };
+
+  const handleCopySession = (session: AgentSession) => {
+    const key = `${session.agent}:${session.sessionId}`;
+    void navigator.clipboard.writeText(session.sessionId).then(() => {
+      setCopiedSessionKey(key);
+      window.setTimeout(() => {
+        setCopiedSessionKey((prev) => (prev === key ? null : prev));
+      }, 1500);
+    });
   };
 
   const handleSave = async () => {
@@ -329,6 +381,98 @@ export function TaskInspector({
             >
               Add
             </button>
+          </form>
+        </div>
+
+        <div className="field-group">
+          <label className="field-label">
+            Agent Sessions ({task.agentSessions?.length ?? 0})
+          </label>
+          {task.agentSessions && task.agentSessions.length > 0 && (
+            <div className="inspector-sessions">
+              {task.agentSessions.map((sess) => {
+                const key = `${sess.agent}:${sess.sessionId}`;
+                return (
+                  <div key={key} className="inspector-session-row">
+                    <div className="inspector-session-main">
+                      <div className="inspector-session-top">
+                        <span className="chip agent-chip">
+                          <Bot size={11} />
+                          {sess.agent}
+                        </span>
+                        {sess.model && <span className="chip">{sess.model}</span>}
+                        {sess.machine && <span className="chip">{sess.machine}</span>}
+                      </div>
+                      <code className="inspector-session-id" title={sess.sessionId}>
+                        {sess.sessionId}
+                      </code>
+                    </div>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title="Copy session ID"
+                      onClick={() => handleCopySession(sess)}
+                    >
+                      {copiedSessionKey === key ? <Check size={13} /> : <Copy size={13} />}
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title="Detach agent session"
+                      onClick={() =>
+                        void onDetachAgent(task.id, {
+                          agent: sess.agent,
+                          sessionId: sess.sessionId,
+                        })
+                      }
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          <form className="session-attach-form" onSubmit={(e) => void handleAttachAgent(e)}>
+            <div className="field-row">
+              <input
+                className="input"
+                placeholder="Agent (e.g. codex)"
+                value={newAgentName}
+                disabled={attachingAgent}
+                onChange={(e) => setNewAgentName(e.target.value)}
+              />
+              <input
+                className="input"
+                placeholder="Session / Thread ID"
+                value={newSessionId}
+                disabled={attachingAgent}
+                onChange={(e) => setNewSessionId(e.target.value)}
+              />
+            </div>
+            <div className="session-attach-second-row">
+              <input
+                className="input"
+                placeholder="Model (optional)"
+                value={newModel}
+                disabled={attachingAgent}
+                onChange={(e) => setNewModel(e.target.value)}
+              />
+              <input
+                className="input"
+                placeholder="Machine"
+                value={newMachine}
+                disabled={attachingAgent}
+                onChange={(e) => setNewMachine(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="btn"
+                disabled={attachingAgent || !newAgentName.trim() || !newSessionId.trim()}
+              >
+                Attach
+              </button>
+            </div>
           </form>
         </div>
 

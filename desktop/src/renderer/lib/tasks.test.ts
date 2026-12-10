@@ -14,6 +14,7 @@ import {
   getRootTasksForList,
   rankDailyTasks,
   rankLongTermTasks,
+  summarizeAgentSessions,
 } from "./tasks";
 
 function makeTask(overrides: Partial<TodoTask>): TodoTask {
@@ -114,6 +115,27 @@ describe("task ranking and progress helpers", () => {
     const cyclicB = makeTask({ id: "b", parentId: "a" });
     const leaf = makeTask({ id: "c", parentId: "b" });
     expect(collectDescendantIds("a", [cyclicA, cyclicB, leaf])).toEqual(new Set(["b", "c"]));
+  });
+
+  it("summarizes single and multi-agent session associations", () => {
+    expect(summarizeAgentSessions([])).toBeNull();
+    expect(
+      summarizeAgentSessions([
+        { agent: "codex", sessionId: "thr-1", machine: "mac-mini", model: "gpt-5" },
+      ]),
+    ).toEqual({
+      label: "codex · mac-mini",
+      tooltip: "codex · gpt-5 · mac-mini · thr-1",
+    });
+    expect(
+      summarizeAgentSessions([
+        { agent: "codex", sessionId: "thr-1", machine: "mac-mini", model: "gpt-5" },
+        { agent: "antigravity-cli", sessionId: "conv-2", machine: "mac-mini", model: "gemini" },
+      ]),
+    ).toEqual({
+      label: "codex, antigravity-cli · mac-mini",
+      tooltip: "codex · gpt-5 · mac-mini · thr-1\nantigravity-cli · gemini · mac-mini · conv-2",
+    });
   });
 });
 

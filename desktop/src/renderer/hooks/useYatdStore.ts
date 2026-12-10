@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 
 import type {
+  AgentSession,
   AuthMode,
   DaemonConnectionState,
   ProjectKind,
@@ -18,6 +19,7 @@ export function useYatdStore() {
   });
   const [authMode, setAuthMode] = useState<AuthMode>("none");
   const [pollSeconds, setPollSecondsState] = useState<number>(20);
+  const [resolvedMachine, setResolvedMachine] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [platform, setPlatform] = useState<NodeJS.Platform>("darwin");
@@ -47,6 +49,7 @@ export function useYatdStore() {
       .then((cfg) => {
         if (!active) return;
         setPollSecondsState(cfg.pollSeconds);
+        setResolvedMachine(cfg.resolvedMachine ?? cfg.machineName ?? null);
       })
       .catch(() => {
         // Ignore config fetch error while daemon starts
@@ -147,6 +150,22 @@ export function useYatdStore() {
     [runAction],
   );
 
+  const attachAgent = useCallback(
+    async (taskId: string, session: AgentSession) => {
+      const snap = await runAction(() => window.yatd.attachAgent(taskId, session));
+      if (snap) setSnapshot(snap);
+    },
+    [runAction],
+  );
+
+  const detachAgent = useCallback(
+    async (taskId: string, filter: { sessionId?: string; agent?: string }) => {
+      const snap = await runAction(() => window.yatd.detachAgent(taskId, filter));
+      if (snap) setSnapshot(snap);
+    },
+    [runAction],
+  );
+
   const carryOver = useCallback(
     async (taskId: string) => {
       const snap = await runAction(() => window.yatd.carryOver(taskId));
@@ -217,6 +236,7 @@ export function useYatdStore() {
     connection,
     authMode,
     pollSeconds,
+    resolvedMachine,
     isSyncing,
     actionError,
     clearError: () => setActionError(null),
@@ -228,6 +248,8 @@ export function useYatdStore() {
     startTask,
     updateTask,
     sliceTask,
+    attachAgent,
+    detachAgent,
     carryOver,
     trashTask,
     setToken,

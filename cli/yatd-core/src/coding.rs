@@ -2,7 +2,9 @@ use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc
 use serde_json::{json, Map, Value};
 use thiserror::Error;
 
-use crate::models::{Horizon, Priority, Repeat, Schema, TaskChange, TaskDate, TaskStatus, TodoTask};
+use crate::models::{
+    AgentSession, Horizon, Priority, Repeat, Schema, TaskChange, TaskDate, TaskStatus, TodoTask,
+};
 
 #[derive(Debug, Error)]
 pub enum NotionError {
@@ -118,6 +120,14 @@ pub fn task_from_page(page: &Value) -> Option<TodoTask> {
 
     let short_id = parse_unique_id(props.get(Schema::SHORT_ID));
 
+    let agent_sessions = props
+        .get(Schema::AGENT_SESSIONS)
+        .and_then(|v| v.get("rich_text"))
+        .map(|rt| rich_text_plain(Some(rt)))
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|raw| serde_json::from_str::<Vec<AgentSession>>(&raw).ok())
+        .unwrap_or_default();
+
     Some(TodoTask {
         id,
         title,
@@ -138,6 +148,7 @@ pub fn task_from_page(page: &Value) -> Option<TodoTask> {
         parent_id,
         notes,
         short_id,
+        agent_sessions,
     })
 }
 
@@ -321,7 +332,66 @@ pub fn properties_for_task(task: &TodoTask) -> Map<String, Value> {
             json!({ "rich_text": rich_text_items(notes, 2000) }),
         );
     }
+    if !task.agent_sessions.is_empty() {
+        insert_agent_session_properties(&mut p, &task.agent_sessions);
+    }
     p
+}
+
+fn sanitize_multi_select_option(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .replace(',', "-")
+        .chars()
+        .take(100)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn multi_select_value<'a>(items: impl Iterator<Item = &'a str>) -> Value {
+    let mut seen = Vec::new();
+    let mut options = Vec::new();
+    for item in items {
+        let Some(opt) = sanitize_multi_select_option(item) else {
+            continue;
+        };
+        let lower = opt.to_ascii_lowercase();
+        if !seen.contains(&lower) {
+            seen.push(lower);
+            options.push(json!({ "name": opt }));
+        }
+    }
+    json!({ "multi_select": options })
+}
+
+pub fn insert_agent_session_properties(p: &mut Map<String, Value>, sessions: &[AgentSession]) {
+    if sessions.is_empty() {
+        p.insert(
+            Schema::AGENT_SESSIONS.to_string(),
+            json!({ "rich_text": [] }),
+        );
+        p.insert(Schema::AGENTS.to_string(), json!({ "multi_select": [] }));
+        p.insert(Schema::MACHINES.to_string(), json!({ "multi_select": [] }));
+        return;
+    }
+    let json_text = serde_json::to_string(sessions).unwrap_or_else(|_| "[]".into());
+    p.insert(
+        Schema::AGENT_SESSIONS.to_string(),
+        json!({ "rich_text": rich_text_items(&json_text, 2000) }),
+    );
+    p.insert(
+        Schema::AGENTS.to_string(),
+        multi_select_value(sessions.iter().map(|s| s.agent.as_str())),
+    );
+    p.insert(
+        Schema::MACHINES.to_string(),
+        multi_select_value(sessions.iter().filter_map(|s| s.machine.as_deref())),
+    );
 }
 
 pub fn properties_for_changes(changes: &[TaskChange]) -> Map<String, Value> {
@@ -381,6 +451,9 @@ pub fn properties_for_changes(changes: &[TaskChange]) -> Map<String, Value> {
                     None => json!({ "select": Value::Null }),
                 };
                 p.insert(Schema::PRIORITY.to_string(), val);
+            }
+            TaskChange::AgentSessions(sessions) => {
+                insert_agent_session_properties(&mut p, sessions);
             }
         }
     }

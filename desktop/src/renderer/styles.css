@@ -809,6 +809,63 @@ body.mode-board {
   opacity: 0.65;
 }
 
+.chip.agent-chip {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.inspector-sessions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.inspector-session-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+}
+
+.inspector-session-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.inspector-session-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.inspector-session-id {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-attach-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.session-attach-second-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 6px;
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;

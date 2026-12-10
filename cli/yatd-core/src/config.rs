@@ -23,6 +23,7 @@ pub struct LocalConfig {
     pub root_page_id: Option<String>,
     pub poll_seconds: u64,
     pub day_start_hour: i32,
+    pub machine_name: Option<String>,
 }
 
 impl Default for LocalConfig {
@@ -34,6 +35,7 @@ impl Default for LocalConfig {
             root_page_id: None,
             poll_seconds: 20,
             day_start_hour: 4,
+            machine_name: None,
         }
     }
 }
@@ -113,6 +115,65 @@ pub fn runtime_dir() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".yatd")
+}
+
+pub fn detect_hostname() -> Option<String> {
+    let normalize = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        let trimmed = trimmed
+            .strip_suffix(".local")
+            .or_else(|| trimmed.strip_suffix(".LOCAL"))
+            .unwrap_or(trimmed)
+            .trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            if let Some(name) = normalize(&val) {
+                return Some(name);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    if let Ok(out) = Command::new("hostname").arg("-s").output() {
+        if out.status.success() {
+            if let Some(name) = normalize(&String::from_utf8_lossy(&out.stdout)) {
+                return Some(name);
+            }
+        }
+    }
+
+    if let Ok(out) = Command::new("hostname").output() {
+        if out.status.success() {
+            if let Some(name) = normalize(&String::from_utf8_lossy(&out.stdout)) {
+                return Some(name);
+            }
+        }
+    }
+
+    None
+}
+
+pub fn resolve_machine_name(cfg: &LocalConfig) -> Option<String> {
+    if let Ok(val) = std::env::var("YATD_MACHINE") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(ref configured) = cfg.machine_name {
+        let trimmed = configured.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    detect_hostname()
 }
 
 /// Resolves Notion credentials:

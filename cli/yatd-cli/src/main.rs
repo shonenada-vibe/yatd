@@ -9,10 +9,10 @@ use clap::{Parser, Subcommand};
 use yatd_core::{config_dir, data_dir, runtime_dir};
 
 use commands::{
-    cmd_add, cmd_auth, cmd_carry_over, cmd_complete, cmd_config, cmd_edit, cmd_ls, cmd_note,
-    cmd_projects, cmd_reopen, cmd_rm, cmd_show, cmd_slice, cmd_start, cmd_status, cmd_sync,
-    AddArgs, AuthCommand, ConfigCommand, EditArgs, LsArgs, NoteArgs, ProjectsCommand, ShowArgs,
-    SliceArgs, StatusArgs, SyncArgs, TaskIdArgs,
+    cmd_add, cmd_attach, cmd_auth, cmd_carry_over, cmd_complete, cmd_config, cmd_detach, cmd_edit,
+    cmd_ls, cmd_note, cmd_projects, cmd_reopen, cmd_rm, cmd_show, cmd_slice, cmd_start, cmd_status,
+    cmd_sync, AddArgs, AttachArgs, AuthCommand, ConfigCommand, DetachArgs, EditArgs, LsArgs,
+    NoteArgs, ProjectsCommand, ShowArgs, SliceArgs, StartArgs, StatusArgs, SyncArgs, TaskIdArgs,
 };
 use herdr::{run_herdr_command, HerdrCommand};
 use ipc::{run_daemon, DaemonClient, RpcMessage, RpcRequest};
@@ -51,7 +51,11 @@ enum Command {
     /// Reopen a completed task
     Reopen(TaskIdArgs),
     /// Start a task (sets Status=Started and Started timestamp)
-    Start(TaskIdArgs),
+    Start(StartArgs),
+    /// Attach an agent session (agent, session/thread ID, machine, model) to a task
+    Attach(AttachArgs),
+    /// Detach matching agent session(s) from a task
+    Detach(DetachArgs),
     /// Carry over an overdue task to Today
     #[command(visible_alias = "carry")]
     CarryOver(TaskIdArgs),
@@ -110,6 +114,8 @@ async fn main() -> Result<()> {
         Command::Done(args) => cmd_complete(args).await,
         Command::Reopen(args) => cmd_reopen(args).await,
         Command::Start(args) => cmd_start(args).await,
+        Command::Attach(args) => cmd_attach(args).await,
+        Command::Detach(args) => cmd_detach(args).await,
         Command::CarryOver(args) => cmd_carry_over(args).await,
         Command::Rm(args) => cmd_rm(args).await,
         Command::Projects(sub) => cmd_projects(sub).await,
@@ -443,6 +449,7 @@ mod tests {
             serde_json::to_string(&RpcRequest::SetConfig {
                 poll_seconds: Some(15),
                 day_start_hour: Some(5),
+                machine_name: Some("dev-mac".into()),
             })
             .unwrap()
         );
@@ -620,7 +627,17 @@ mod tests {
                         "Horizon": { "select": { "name": "Daily" } },
                         "Status": { "select": { "name": status_name } },
                         "Parent ID": { "rich_text": parent_rt["rich_text"].as_array().cloned().unwrap_or_default().into_iter().map(|item| json!({ "plain_text": item["text"]["content"].as_str().unwrap_or("") })).collect::<Vec<_>>() },
-                        "Notes": { "rich_text": notes_rt["rich_text"].as_array().cloned().unwrap_or_default().into_iter().map(|item| json!({ "plain_text": item["text"]["content"].as_str().unwrap_or("") })).collect::<Vec<_>>() }
+                        "Notes": { "rich_text": notes_rt["rich_text"].as_array().cloned().unwrap_or_default().into_iter().map(|item| json!({ "plain_text": item["text"]["content"].as_str().unwrap_or("") })).collect::<Vec<_>>() },
+                        "Agent Sessions": {
+                            "rich_text": props
+                                .get("Agent Sessions")
+                                .and_then(|v| v["rich_text"].as_array())
+                                .cloned()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|item| json!({ "plain_text": item["text"]["content"].as_str().unwrap_or("") }))
+                                .collect::<Vec<_>>()
+                        }
                     }
                 });
                 self.pages.lock().unwrap().push(new_page.clone());
@@ -792,6 +809,7 @@ mod tests {
             &mut lines1,
             &RpcRequest::StartTask {
                 task_id: local_id.clone(),
+                session: None,
             },
         )
         .await;
@@ -914,6 +932,7 @@ mod tests {
                 title: "Confirm API schema".into(),
                 status: Some(yatd_core::TaskStatus::Review),
                 notes: Some("Confirm field names".into()),
+                session: None,
             },
         )
         .await;
@@ -935,6 +954,7 @@ mod tests {
                 title: "Verify edge cases ?review !h".into(),
                 status: None,
                 notes: None,
+                session: None,
             },
         )
         .await;
@@ -965,6 +985,126 @@ mod tests {
             }
             other => panic!("unexpected flush response: {other:?}"),
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn daemon_attaches_multiple_agents_and_detaches() {
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let base = std::env::temp_dir().join(format!("yt-agent-{short_id}"));
+        let cfg_dir = base.join("cfg");
+        let dt_dir = base.join("dt");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        seed_store_with_project(&dt_dir);
+
+        let transport = std::sync::Arc::new(SlowMockTransport::new(5));
+        let hub = DaemonHub::new_with_transport(cfg_dir, dt_dir, transport.clone()).unwrap();
+
+        let (c1, s1) = tokio::io::duplex(8192);
+        let (r1, w1) = tokio::io::split(s1);
+        hub.spawn_client(r1, w1);
+        let (cr1, mut cw1) = tokio::io::split(c1);
+        let mut lines1 = BufReader::new(cr1).lines();
+
+        let mut draft = yatd_core::TodoTask::new_draft("Multi-agent task");
+        draft.project_id = Some("ds-1".into());
+        let task_id = match send_rpc(&mut cw1, &mut lines1, &RpcRequest::CreateTask { task: draft }).await {
+            RpcMessage::Ok { task: Some(t), .. } => t.id,
+            other => panic!("unexpected create: {other:?}"),
+        };
+
+        let attach1 = send_rpc(
+            &mut cw1,
+            &mut lines1,
+            &RpcRequest::AttachAgent {
+                task_id: task_id.clone(),
+                session: yatd_core::AgentSession {
+                    agent: "codex".into(),
+                    session_id: "thread-1".into(),
+                    machine: None,
+                    model: Some("gpt-5".into()),
+                },
+            },
+        )
+        .await;
+        match attach1 {
+            RpcMessage::Ok { task: Some(t), .. } => {
+                assert_eq!(t.agent_sessions.len(), 1);
+                assert_eq!(t.agent_sessions[0].agent, "codex");
+                assert!(t.agent_sessions[0].machine.as_deref().is_some_and(|m| !m.is_empty()));
+            }
+            other => panic!("unexpected attach1: {other:?}"),
+        }
+
+        // Attach a second agent session on the same task
+        let attach2 = send_rpc(
+            &mut cw1,
+            &mut lines1,
+            &RpcRequest::AttachAgent {
+                task_id: task_id.clone(),
+                session: yatd_core::AgentSession {
+                    agent: "antigravity-cli".into(),
+                    session_id: "conv-2".into(),
+                    machine: Some("build-box".into()),
+                    model: Some("gemini-2.5-pro".into()),
+                },
+            },
+        )
+        .await;
+        match attach2 {
+            RpcMessage::Ok { task: Some(t), .. } => {
+                assert_eq!(t.agent_sessions.len(), 2);
+            }
+            other => panic!("unexpected attach2: {other:?}"),
+        }
+
+        // Upsert existing (codex, thread-1) updates machine without adding a duplicate
+        let attach_dup = send_rpc(
+            &mut cw1,
+            &mut lines1,
+            &RpcRequest::AttachAgent {
+                task_id: task_id.clone(),
+                session: yatd_core::AgentSession {
+                    agent: "codex".into(),
+                    session_id: "thread-1".into(),
+                    machine: Some("laptop".into()),
+                    model: None,
+                },
+            },
+        )
+        .await;
+        match attach_dup {
+            RpcMessage::Ok { task: Some(t), .. } => {
+                assert_eq!(t.agent_sessions.len(), 2);
+                assert_eq!(t.agent_sessions[0].machine.as_deref(), Some("laptop"));
+                assert_eq!(t.agent_sessions[0].model.as_deref(), Some("gpt-5"));
+            }
+            other => panic!("unexpected attach_dup: {other:?}"),
+        }
+
+        // Detach codex
+        let detach = send_rpc(
+            &mut cw1,
+            &mut lines1,
+            &RpcRequest::DetachAgent {
+                task_id: task_id.clone(),
+                session_id: Some("thread-1".into()),
+                agent: None,
+            },
+        )
+        .await;
+        match detach {
+            RpcMessage::Ok { task: Some(t), .. } => {
+                assert_eq!(t.agent_sessions.len(), 1);
+                assert_eq!(t.agent_sessions[0].agent, "antigravity-cli");
+            }
+            other => panic!("unexpected detach: {other:?}"),
+        }
+
+        let flush_resp = send_rpc(&mut cw1, &mut lines1, &RpcRequest::Flush).await;
+        assert!(matches!(flush_resp, RpcMessage::Ok { .. }));
+        assert!(!transport.patch_paths.lock().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
     }

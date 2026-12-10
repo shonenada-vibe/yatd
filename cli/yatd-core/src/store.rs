@@ -273,7 +273,25 @@ impl LocalStore {
         if let Some(existing) = self.snapshot.open.iter()
             .filter(|t| t.matches_open_draft(&task))
             .min_by_key(|t| (t.created_time, t.id.clone())) {
-            return existing.clone();
+            let existing = existing.clone();
+            if !task.agent_sessions.is_empty() {
+                let mut merged = existing.clone();
+                let mut changed = false;
+                for s in task.agent_sessions {
+                    if merged.upsert_agent_session(s) {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    if let Some(updated) = self.enqueue_update(
+                        &existing.id,
+                        vec![TaskChange::AgentSessions(merged.agent_sessions)],
+                    ) {
+                        return updated;
+                    }
+                }
+            }
+            return existing;
         }
         task.id = local_id.clone();
         task.created_time = Utc::now();
@@ -650,6 +668,16 @@ impl SyncEngine {
                 } => {
                     let resolved_id = report.id_remap.get(&task_id).cloned().unwrap_or(task_id);
                     let src = NotionSource::new(&project_id, Arc::clone(&self.transport));
+                    if !project_id.is_empty()
+                        && store.snapshot.schema_versions.get(&project_id).copied()
+                            != Some(Schema::SCHEMA_VERSION)
+                    {
+                        src.ensure_schema().await?;
+                        store
+                            .snapshot
+                            .schema_versions
+                            .insert(project_id.clone(), Schema::SCHEMA_VERSION);
+                    }
                     src.update(&resolved_id, &changes).await?;
                     let updated = store.snapshot.open.iter().chain(store.snapshot.done_today.iter())
                         .find(|t| t.id == resolved_id).map(|t| t.applying(&changes));

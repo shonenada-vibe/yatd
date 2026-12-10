@@ -8,11 +8,15 @@ pub mod quick_add;
 pub mod store;
 
 pub use coding::{extract_id, tasks_from_query_response, NotionError};
-pub use config::{config_dir, data_dir, resolve_auth, runtime_dir, ConnectionMode, LocalConfig, ResolvedAuth};
+pub use config::{
+    config_dir, data_dir, detect_hostname, resolve_auth, resolve_machine_name, runtime_dir,
+    ConnectionMode, LocalConfig, ResolvedAuth,
+};
 pub use git::{detect_repo, match_project_for_repo, normalize_remote, RepoContext};
 pub use models::{
-    DiscoveredDatabase, Horizon, Priority, Project, ProjectKind, Repeat, ScheduleRule, Schema,
-    SharedSettings, SourceConfig, SourceMetadata, TaskChange, TaskDate, TaskStatus, TodoTask,
+    AgentSession, DiscoveredDatabase, Horizon, Priority, Project, ProjectKind, Repeat,
+    ScheduleRule, Schema, SharedSettings, SourceConfig, SourceMetadata, TaskChange, TaskDate,
+    TaskStatus, TodoTask,
 };
 pub use notion::{NotionHttp, NotionSettingsDocument, NotionSource, NotionTransport, NtnCli};
 pub use planner::{active_project_ids, Bucket, Planner};
@@ -321,6 +325,7 @@ mod tests {
                     "properties": {
                         "Name": { "title": [{ "plain_text": props["Name"]["title"][0]["text"]["content"].as_str().unwrap_or("New") }] },
                         "YATD Creation ID": props["YATD Creation ID"].clone(),
+                        "Agent Sessions": props.get("Agent Sessions").cloned().unwrap_or(Value::Null),
                         "Done": { "checkbox": false },
                         "Horizon": { "select": { "name": "Daily" } },
                         "Status": { "select": { "name": "Open" } }
@@ -556,5 +561,119 @@ exit 1
 
         cfg.token = Some("ntn_1234567890abcdef".into());
         assert_eq!(cfg.masked_token(), Some("ntn_12...cdef".into()));
+    }
+
+    #[test]
+    fn agent_session_upsert_dedup_and_remove() {
+        let mut task = TodoTask::new_draft("Implement multi-agent links");
+        assert!(task.upsert_agent_session(AgentSession {
+            agent: "codex".into(),
+            session_id: "thr-1".into(),
+            machine: Some("mac-mini".into()),
+            model: None,
+        }));
+        assert_eq!(task.agent_sessions.len(), 1);
+
+        // Re-attaching same (agent, sessionId) updates model without duplicating
+        assert!(task.upsert_agent_session(AgentSession {
+            agent: "CODEX".into(),
+            session_id: "thr-1".into(),
+            machine: None,
+            model: Some("gpt-5".into()),
+        }));
+        assert_eq!(task.agent_sessions.len(), 1);
+        assert_eq!(task.agent_sessions[0].machine.as_deref(), Some("mac-mini"));
+        assert_eq!(task.agent_sessions[0].model.as_deref(), Some("gpt-5"));
+
+        // Re-attaching with identical data is a no-op
+        assert!(!task.upsert_agent_session(AgentSession {
+            agent: "codex".into(),
+            session_id: "thr-1".into(),
+            machine: Some("mac-mini".into()),
+            model: Some("gpt-5".into()),
+        }));
+
+        // Attaching second agent appends
+        assert!(task.upsert_agent_session(AgentSession {
+            agent: "antigravity-cli".into(),
+            session_id: "conv-2".into(),
+            machine: Some("workstation".into()),
+            model: Some("gemini-2.5-pro".into()),
+        }));
+        assert_eq!(task.agent_sessions.len(), 2);
+        assert_eq!(task.unique_agents(), vec!["codex", "antigravity-cli"]);
+        assert_eq!(task.unique_machines(), vec!["mac-mini", "workstation"]);
+
+        assert!(task.remove_agent_sessions(Some("thr-1"), None));
+        assert_eq!(task.agent_sessions.len(), 1);
+        assert_eq!(task.agent_sessions[0].session_id, "conv-2");
+
+        assert!(!task.remove_agent_sessions(None, None));
+        assert!(task.remove_agent_sessions(None, Some("ANTIGRAVITY-CLI")));
+        assert!(task.agent_sessions.is_empty());
+    }
+
+    #[test]
+    fn agent_sessions_notion_round_trip_and_multi_select() {
+        let mut task = TodoTask::new_draft("Track session");
+        task.agent_sessions = vec![
+            AgentSession {
+                agent: "codex".into(),
+                session_id: "t-1".into(),
+                machine: Some("mac,mini".into()),
+                model: Some("gpt-5".into()),
+            },
+            AgentSession {
+                agent: "claude".into(),
+                session_id: "c-2".into(),
+                machine: Some("mac,mini".into()),
+                model: None,
+            },
+        ];
+
+        let props = coding::properties_for_task(&task);
+        assert!(props.contains_key(Schema::AGENT_SESSIONS));
+        let agents_ms = props[Schema::AGENTS]["multi_select"].as_array().unwrap();
+        assert_eq!(agents_ms.len(), 2);
+        let machines_ms = props[Schema::MACHINES]["multi_select"].as_array().unwrap();
+        assert_eq!(machines_ms.len(), 1);
+        assert_eq!(machines_ms[0]["name"].as_str(), Some("mac-mini"));
+
+        let page = json!({
+            "object": "page",
+            "id": "page-sessions",
+            "created_time": "2026-12-09T01:00:00.000Z",
+            "last_edited_time": "2026-12-09T01:00:00.000Z",
+            "in_trash": false,
+            "properties": {
+                "Name": { "title": [{ "plain_text": "Track session" }] },
+                "Done": { "checkbox": false },
+                "Horizon": { "select": { "name": "Daily" } },
+                "Status": { "select": { "name": "Started" } },
+                "Agent Sessions": props[Schema::AGENT_SESSIONS].clone(),
+            }
+        });
+
+        let parsed = coding::task_from_page(&page).expect("parse page with sessions");
+        assert_eq!(parsed.agent_sessions, task.agent_sessions);
+
+        // Clearing sessions clears both rich_text and multi_select fields
+        let clear_props =
+            coding::properties_for_changes(&[TaskChange::AgentSessions(Vec::new())]);
+        assert_eq!(clear_props[Schema::AGENT_SESSIONS], json!({ "rich_text": [] }));
+        assert_eq!(clear_props[Schema::AGENTS], json!({ "multi_select": [] }));
+        assert_eq!(clear_props[Schema::MACHINES], json!({ "multi_select": [] }));
+    }
+
+    #[test]
+    fn machine_name_resolution_uses_config_and_hostname() {
+        let mut cfg = LocalConfig::default();
+        cfg.machine_name = Some("custom-box".into());
+        assert_eq!(resolve_machine_name(&cfg).as_deref(), Some("custom-box"));
+
+        let auto_cfg = LocalConfig::default();
+        // Should return non-empty hostname on developer workstation unless both env & hostname fail
+        let detected = resolve_machine_name(&auto_cfg);
+        assert!(detected.as_deref().is_some_and(|s| !s.is_empty()));
     }
 }

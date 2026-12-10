@@ -165,6 +165,7 @@ Keep the user's shared YATD (Notion) task database synchronized via the `yatd` C
 
 - **Avoid duplicates:** Check open tasks first with `yatd ls --all --done --sync --json`. Reuse a matching task ID if one already exists.
 - **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects bound git repos and falls back to `Global`/default), then mark it active with `yatd start <ID> --wait --json`. For subtasks (including items needing user confirmation), use `yatd sub <PARENT_ID> "<title>" --status review --note "<what to confirm>" --wait --json` (or `yatd sub <PARENT_ID> "<title>" --wait --json`).
+- **Agent session & machine tracking:** Link the active agent (`--agent`), conversation/thread ID (`--session`), and model (`--model`) on `add`/`start`/`sub` or via `yatd attach <ID> --agent <name> --session <id> [--model <model>] --wait --json`. Multiple agents/machines can be attached per task; `machine` defaults automatically to `YATD_MACHINE`, `config.toml`, or the OS hostname.
 - **On blocked / review:** Update with `yatd status <ID> blocked --note "<reason>" --wait --json` or `yatd status <ID> review --note "<summary>" --wait --json`.
 - **On completion:** Once verified, mark the task complete with `yatd done <ID> --wait --json`.
 - **Sandbox execution:** `yatd` connects to the host daemon (`~/.yatd/ipc.sock`) and local YATD data dir (`~/Library/Application Support/yatd` on macOS). When running inside a sandboxed agent (Codex, Antigravity, etc.), execute `yatd` outside the sandbox (escalated/host permissions) so IPC and Notion sync succeed.
@@ -183,6 +184,7 @@ Keep the user's shared YATD (Notion) task database synchronized via the `yatd` C
 
 - **Avoid duplicates:** Check open tasks first with `yatd ls --all --done --sync --json`. Reuse a matching task ID if one already exists.
 - **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects bound git repos and falls back to `Global`/default), then mark it active with `yatd start <ID> --wait --json`. For subtasks (including items needing user confirmation), use `yatd sub <PARENT_ID> "<title>" --status review --note "<what to confirm>" --wait --json` (or `yatd sub <PARENT_ID> "<title>" --wait --json`).
+- **Agent session & machine tracking:** Link the active agent (`--agent`), conversation/thread ID (`--session`), and model (`--model`) on `add`/`start`/`sub` or via `yatd attach <ID> --agent <name> --session <id> [--model <model>] --wait --json`. Multiple agents/machines can be attached per task; `machine` defaults automatically to `YATD_MACHINE`, `config.toml`, or the OS hostname.
 - **On blocked / review:** Update with `yatd status <ID> blocked --note "<reason>" --wait --json` or `yatd status <ID> review --note "<summary>" --wait --json`.
 - **On completion:** Once verified, mark the task complete with `yatd done <ID> --wait --json`.
 - **Sandbox execution:** `yatd` connects to the host daemon (`~/.yatd/ipc.sock`) and local YATD data dir (`~/Library/Application Support/yatd` on macOS). When running inside a sandboxed agent (Codex, Antigravity, etc.), execute `yatd` outside the sandbox (escalated/host permissions) so IPC and Notion sync succeed.
@@ -217,6 +219,8 @@ prefix_rule(pattern=["yatd", "sync"], decision="allow")
 prefix_rule(pattern=["yatd", "projects"], decision="allow")
 prefix_rule(pattern=["yatd", "auth", "status"], decision="allow")
 prefix_rule(pattern=["yatd", "config", "show"], decision="allow")
+prefix_rule(pattern=["yatd", "attach"], decision="allow")
+prefix_rule(pattern=["yatd", "detach"], decision="allow")
 ```
 
 ---
@@ -225,8 +229,11 @@ prefix_rule(pattern=["yatd", "config", "show"], decision="allow")
 
 ```sh
 yatd ls --all --json                                  # list all open tasks
+yatd ls --agent codex --machine mac-mini --json       # filter by linked agent / machine
 yatd add "Implement feature X !h" --wait --json       # add task (auto-detects bound repo or Global)
-yatd start <ID> --wait --json                         # mark Started & record start timestamp
+yatd start <ID> --agent codex --session <ID> --wait --json
+yatd attach <ID> --agent antigravity-cli --session <ID> --model gemini-2.5-pro --wait --json
+yatd detach <ID> --session <ID> --wait --json
 yatd sub <PARENT_ID> "Subtask title" --wait --json    # add subtask under any parent task
 yatd sub <PARENT_ID> "Confirm X" --status review --note "Details" --wait --json
 yatd slice <PARENT_ID> "Subtask title" --wait --json  # alias of `sub`

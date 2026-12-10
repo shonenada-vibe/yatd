@@ -10,6 +10,13 @@ export interface TaskDate {
   hasTime: boolean;
 }
 
+export interface AgentSession {
+  agent: string;
+  sessionId: string;
+  machine?: string | null;
+  model?: string | null;
+}
+
 export interface TodoTask {
   id: string;
   title: string;
@@ -30,6 +37,7 @@ export interface TodoTask {
   parentId?: string | null;
   notes?: string | null;
   shortId?: string | null;
+  agentSessions?: AgentSession[];
 }
 
 export interface Project {
@@ -82,7 +90,8 @@ export type TaskChange =
   | { type: "parentId"; value: string | null }
   | { type: "notes"; value: string | null }
   | { type: "title"; value: string }
-  | { type: "priority"; value: Priority | null };
+  | { type: "priority"; value: Priority | null }
+  | { type: "agentSessions"; value: AgentSession[] };
 
 export type AuthMode = "token" | "ntn" | "none";
 
@@ -95,6 +104,8 @@ export interface DaemonConfig {
   pollSeconds: number;
   dayStartHour: number;
   authMode?: AuthMode;
+  machineName?: string | null;
+  resolvedMachine?: string | null;
 }
 
 export interface QuickAddPayload {
@@ -120,6 +131,11 @@ export interface YatdBridge {
     parentId: string,
     title: string,
     options?: SubtaskOptions,
+  ) => Promise<StoreSnapshot>;
+  attachAgent: (taskId: string, session: AgentSession) => Promise<StoreSnapshot>;
+  detachAgent: (
+    taskId: string,
+    filter: { sessionId?: string; agent?: string },
   ) => Promise<StoreSnapshot>;
   carryOver: (taskId: string) => Promise<StoreSnapshot>;
   trashTask: (taskId: string) => Promise<StoreSnapshot>;

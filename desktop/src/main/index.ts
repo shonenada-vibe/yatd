@@ -2,6 +2,7 @@ import { app, BrowserWindow, globalShortcut, ipcMain, shell } from "electron";
 import path from "node:path";
 
 import type {
+  AgentSession,
   AuthMode,
   DaemonConnectionState,
   ProjectKind,
@@ -165,6 +166,35 @@ function registerIpcHandlers(): void {
     },
   );
 
+  ipcMain.handle(
+    "yatd:attachAgent",
+    async (_event, taskId: string, session: AgentSession) => {
+      await daemon.ensureRunning();
+      const resp = await daemon.request({
+        method: "attach_agent",
+        task_id: taskId,
+        session,
+      });
+      if (resp.snapshot) broadcastSnapshot(resp.snapshot);
+      return resp.snapshot ?? latestSnapshot;
+    },
+  );
+
+  ipcMain.handle(
+    "yatd:detachAgent",
+    async (_event, taskId: string, filter: { sessionId?: string; agent?: string }) => {
+      await daemon.ensureRunning();
+      const resp = await daemon.request({
+        method: "detach_agent",
+        task_id: taskId,
+        session_id: filter.sessionId ?? null,
+        agent: filter.agent ?? null,
+      });
+      if (resp.snapshot) broadcastSnapshot(resp.snapshot);
+      return resp.snapshot ?? latestSnapshot;
+    },
+  );
+
   ipcMain.handle("yatd:carryOver", async (_event, taskId: string) => {
     await daemon.ensureRunning();
     const resp = await daemon.request({ method: "carry_over", task_id: taskId });
@@ -216,11 +246,21 @@ function registerIpcHandlers(): void {
     await daemon.ensureRunning();
     const resp = await daemon.request({ method: "get_config" });
     if (resp.snapshot) broadcastSnapshot(resp.snapshot);
-    const parsed = resp.message ? (JSON.parse(resp.message) as { pollSeconds?: number; dayStartHour?: number; authMode?: AuthMode }) : {};
+    const parsed = resp.message
+      ? (JSON.parse(resp.message) as {
+          pollSeconds?: number;
+          dayStartHour?: number;
+          authMode?: AuthMode;
+          machineName?: string | null;
+          resolvedMachine?: string | null;
+        })
+      : {};
     return {
       pollSeconds: parsed.pollSeconds ?? 20,
       dayStartHour: parsed.dayStartHour ?? 4,
       authMode: parsed.authMode ?? "none",
+      machineName: parsed.machineName ?? null,
+      resolvedMachine: parsed.resolvedMachine ?? null,
     };
   });
 
@@ -231,11 +271,21 @@ function registerIpcHandlers(): void {
       poll_seconds: pollSeconds,
     });
     if (resp.snapshot) broadcastSnapshot(resp.snapshot);
-    const parsed = resp.message ? (JSON.parse(resp.message) as { pollSeconds?: number; dayStartHour?: number; authMode?: AuthMode }) : {};
+    const parsed = resp.message
+      ? (JSON.parse(resp.message) as {
+          pollSeconds?: number;
+          dayStartHour?: number;
+          authMode?: AuthMode;
+          machineName?: string | null;
+          resolvedMachine?: string | null;
+        })
+      : {};
     return {
       pollSeconds: parsed.pollSeconds ?? pollSeconds,
       dayStartHour: parsed.dayStartHour ?? 4,
       authMode: parsed.authMode ?? "none",
+      machineName: parsed.machineName ?? null,
+      resolvedMachine: parsed.resolvedMachine ?? null,
     };
   });
 

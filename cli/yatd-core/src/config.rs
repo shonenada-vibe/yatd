@@ -14,6 +14,33 @@ pub enum ConnectionMode {
     Ntn,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentSyncScope {
+    #[default]
+    All,
+    BoundProject,
+}
+
+impl AgentSyncScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AgentSyncScope::All => "all",
+            AgentSyncScope::BoundProject => "bound-project",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "all" | "any" => Some(AgentSyncScope::All),
+            "bound-project" | "bound" | "project" | "project-only" => {
+                Some(AgentSyncScope::BoundProject)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LocalConfig {
@@ -24,6 +51,7 @@ pub struct LocalConfig {
     pub poll_seconds: u64,
     pub day_start_hour: i32,
     pub machine_name: Option<String>,
+    pub agent_sync_scope: AgentSyncScope,
 }
 
 impl Default for LocalConfig {
@@ -36,6 +64,7 @@ impl Default for LocalConfig {
             poll_seconds: 20,
             day_start_hour: 4,
             machine_name: None,
+            agent_sync_scope: AgentSyncScope::All,
         }
     }
 }
@@ -174,6 +203,15 @@ pub fn resolve_machine_name(cfg: &LocalConfig) -> Option<String> {
         }
     }
     detect_hostname()
+}
+
+pub fn resolve_agent_sync_scope(cfg: &LocalConfig) -> AgentSyncScope {
+    if let Ok(val) = std::env::var("YATD_AGENT_SYNC") {
+        if let Some(scope) = AgentSyncScope::from_str_opt(&val) {
+            return scope;
+        }
+    }
+    cfg.agent_sync_scope
 }
 
 /// Resolves Notion credentials:

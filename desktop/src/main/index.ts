@@ -3,6 +3,7 @@ import path from "node:path";
 
 import type {
   AgentSession,
+  AgentSyncScope,
   AuthMode,
   DaemonConnectionState,
   ProjectKind,
@@ -253,6 +254,7 @@ function registerIpcHandlers(): void {
           authMode?: AuthMode;
           machineName?: string | null;
           resolvedMachine?: string | null;
+          agentSyncScope?: AgentSyncScope;
         })
       : {};
     return {
@@ -261,6 +263,7 @@ function registerIpcHandlers(): void {
       authMode: parsed.authMode ?? "none",
       machineName: parsed.machineName ?? null,
       resolvedMachine: parsed.resolvedMachine ?? null,
+      agentSyncScope: parsed.agentSyncScope ?? "all",
     };
   });
 
@@ -278,6 +281,7 @@ function registerIpcHandlers(): void {
           authMode?: AuthMode;
           machineName?: string | null;
           resolvedMachine?: string | null;
+          agentSyncScope?: AgentSyncScope;
         })
       : {};
     return {
@@ -286,6 +290,34 @@ function registerIpcHandlers(): void {
       authMode: parsed.authMode ?? "none",
       machineName: parsed.machineName ?? null,
       resolvedMachine: parsed.resolvedMachine ?? null,
+      agentSyncScope: parsed.agentSyncScope ?? "all",
+    };
+  });
+
+  ipcMain.handle("yatd:setAgentSyncScope", async (_event, scope: AgentSyncScope) => {
+    await daemon.ensureRunning();
+    const resp = await daemon.request({
+      method: "set_config",
+      agent_sync_scope: scope,
+    });
+    if (resp.snapshot) broadcastSnapshot(resp.snapshot);
+    const parsed = resp.message
+      ? (JSON.parse(resp.message) as {
+          pollSeconds?: number;
+          dayStartHour?: number;
+          authMode?: AuthMode;
+          machineName?: string | null;
+          resolvedMachine?: string | null;
+          agentSyncScope?: AgentSyncScope;
+        })
+      : {};
+    return {
+      pollSeconds: parsed.pollSeconds ?? 20,
+      dayStartHour: parsed.dayStartHour ?? 4,
+      authMode: parsed.authMode ?? "none",
+      machineName: parsed.machineName ?? null,
+      resolvedMachine: parsed.resolvedMachine ?? null,
+      agentSyncScope: parsed.agentSyncScope ?? scope,
     };
   });
 

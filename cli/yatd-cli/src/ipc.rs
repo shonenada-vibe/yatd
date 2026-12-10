@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, Mutex};
 use yatd_core::{
-    resolve_auth, resolve_machine_name, runtime_dir, AgentSession, ConnectionMode, FlushReport,
-    Horizon, LocalConfig, LocalStore, NotionHttp, NotionSource, NotionTransport, NtnCli, Planner,
-    ProjectKind, QueuedMutation, QuickAdd, ResolvedAuth, StoreSnapshot, SyncEngine, TaskChange,
-    TaskDate, TaskStatus, TodoTask,
+    resolve_agent_sync_scope, resolve_auth, resolve_machine_name, runtime_dir, AgentSession,
+    AgentSyncScope, ConnectionMode, FlushReport, Horizon, LocalConfig, LocalStore, NotionHttp,
+    NotionSource, NotionTransport, NtnCli, Planner, ProjectKind, QueuedMutation, QuickAdd,
+    ResolvedAuth, StoreSnapshot, SyncEngine, TaskChange, TaskDate, TaskStatus, TodoTask,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +103,8 @@ pub enum RpcRequest {
         day_start_hour: Option<i32>,
         #[serde(default)]
         machine_name: Option<String>,
+        #[serde(default)]
+        agent_sync_scope: Option<AgentSyncScope>,
     },
     Shutdown,
 }
@@ -574,6 +576,8 @@ fn config_json_payload(cfg: &LocalConfig, snap: &StoreSnapshot) -> String {
         "dayStartHour": cfg.day_start_hour,
         "machineName": cfg.machine_name,
         "resolvedMachine": resolve_machine_name(cfg),
+        "agentSyncScope": resolve_agent_sync_scope(cfg),
+        "configuredAgentSyncScope": cfg.agent_sync_scope,
         "rootPageId": cfg.root_page_id.as_ref().or(snap.root_page_id.as_ref()),
     })
     .to_string()
@@ -1362,6 +1366,7 @@ async fn dispatch_request(
             poll_seconds,
             day_start_hour,
             machine_name,
+            agent_sync_scope,
         } => {
             if let Some(dsh) = day_start_hour {
                 if !(0..=23).contains(&dsh) {
@@ -1384,6 +1389,9 @@ async fn dispatch_request(
                 } else {
                     cfg.machine_name = Some(trimmed.to_string());
                 }
+            }
+            if let Some(scope) = agent_sync_scope {
+                cfg.agent_sync_scope = scope;
             }
             if let Err(e) = cfg.save(cfg_dir) {
                 return RpcMessage::Err {

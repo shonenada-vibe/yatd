@@ -6,10 +6,10 @@ use chrono::{Local, NaiveDate, Utc};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
 use yatd_core::{
-    config_dir, data_dir, detect_repo, match_project_for_repo, resolve_auth, resolve_machine_name,
-    AgentSession, ConnectionMode, Horizon, LocalConfig, LocalStore, NotionSource, Planner,
-    Priority, Project, ProjectKind, QuickAdd, ResolvedAuth, StoreSnapshot, SyncEngine, TaskChange,
-    TaskDate, TaskStatus, TodoTask,
+    config_dir, data_dir, detect_repo, match_project_for_repo, resolve_agent_sync_scope,
+    resolve_auth, resolve_machine_name, AgentSession, AgentSyncScope, ConnectionMode, Horizon,
+    LocalConfig, LocalStore, NotionSource, Planner, Priority, Project, ProjectKind, QuickAdd,
+    ResolvedAuth, StoreSnapshot, SyncEngine, TaskChange, TaskDate, TaskStatus, TodoTask,
 };
 
 use crate::ipc::{build_transport, DaemonClient, RpcMessage, RpcRequest};
@@ -196,6 +196,10 @@ pub struct AddArgs {
     #[command(flatten)]
     pub link: AgentLinkFlags,
 
+    /// Fail instead of falling back to Global when the directory has no bound project library
+    #[arg(long)]
+    pub require_project: bool,
+
     /// Flush change to Notion before exiting (also enabled by YATD_WAIT=1)
     #[arg(short, long)]
     pub wait: bool,
@@ -356,6 +360,19 @@ pub struct EditArgs {
     pub json: bool,
 }
 
+#[derive(Args, Debug)]
+pub struct ContextArgs {
+    /// Sync with Notion before checking project bindings
+    #[arg(long)]
+    pub sync: bool,
+    /// Machine-readable JSON output for agents
+    #[arg(long)]
+    pub json: bool,
+    /// Bypass daemon and read local cache directly
+    #[arg(long)]
+    pub no_daemon: bool,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum ConfigCommand {
     /// Show current local configuration (tokens are masked)
@@ -374,6 +391,9 @@ pub enum ConfigCommand {
         /// Override local machine name (use "auto" to reset to OS hostname)
         #[arg(long)]
         machine: Option<String>,
+        /// Control when agents auto-sync tasks: "bound-project" or "all"
+        #[arg(long)]
+        agent_sync: Option<String>,
     },
 }
 
@@ -800,7 +820,9 @@ pub async fn cmd_add(args: AddArgs) -> Result<()> {
         draft.parent_id = Some(resolved_pid);
     }
     let cfg = LocalConfig::load(&config_dir()).unwrap_or_default();
-    if let Some(sess) = args.link.resolve_session(&cfg, false)? {
+    let session = args.link.resolve_session(&cfg, false)?;
+    let has_agent_session = session.is_some();
+    if let Some(sess) = session {
         draft.upsert_agent_session(sess);
     }
     if let Some(ref notes) = args.notes {
@@ -840,6 +862,19 @@ pub async fn cmd_add(args: AddArgs) -> Result<()> {
             }
         }
     }
+
+    let agent_sync_scope = resolve_agent_sync_scope(&cfg);
+    if should_block_unbound_add(
+        agent_sync_scope,
+        args.require_project,
+        draft.project_id.is_some(),
+        has_agent_session,
+    ) {
+        return Err(anyhow!(
+            "No YATD project library is associated with the current directory (agentSyncScope=bound-project). Skip automatic task creation, bind this repo with `yatd projects bind-repo`, or pass -g / -P / -p <project> explicitly."
+        ));
+    }
+
     if draft.project_id.is_none() {
         draft.project_id = snapshot
             .settings
@@ -1607,6 +1642,7 @@ pub async fn cmd_config(cmd: ConfigCommand) -> Result<()> {
                 None => "none",
             };
             let resolved_machine = resolve_machine_name(&cfg);
+            let agent_sync_scope = resolve_agent_sync_scope(&cfg);
             if json {
                 let payload = serde_json::json!({
                     "configDir": dir.display().to_string(),
@@ -1617,6 +1653,8 @@ pub async fn cmd_config(cmd: ConfigCommand) -> Result<()> {
                     "dayStartHour": cfg.day_start_hour,
                     "machineName": cfg.machine_name,
                     "resolvedMachine": resolved_machine,
+                    "agentSyncScope": agent_sync_scope,
+                    "configuredAgentSyncScope": cfg.agent_sync_scope,
                     "rootPageId": cfg.root_page_id,
                 });
                 println!("{}", serde_json::to_string_pretty(&payload)?);
@@ -1634,6 +1672,7 @@ pub async fn cmd_config(cmd: ConfigCommand) -> Result<()> {
                     (None, None) => "-".into(),
                 };
                 println!("Machine:        {machine_display}");
+                println!("Agent sync:     {}", agent_sync_scope.as_str());
                 if let Some(ref root) = cfg.root_page_id {
                     println!("Root page ID:   {root}");
                 }
@@ -1643,10 +1682,15 @@ pub async fn cmd_config(cmd: ConfigCommand) -> Result<()> {
             poll_seconds,
             day_start_hour,
             machine,
+            agent_sync,
         } => {
-            if poll_seconds.is_none() && day_start_hour.is_none() && machine.is_none() {
+            if poll_seconds.is_none()
+                && day_start_hour.is_none()
+                && machine.is_none()
+                && agent_sync.is_none()
+            {
                 return Err(anyhow!(
-                    "Specify --poll-seconds, --day-start-hour, and/or --machine"
+                    "Specify --poll-seconds, --day-start-hour, --machine, and/or --agent-sync"
                 ));
             }
             if let Some(dsh) = day_start_hour {
@@ -1654,6 +1698,12 @@ pub async fn cmd_config(cmd: ConfigCommand) -> Result<()> {
                     return Err(anyhow!("--day-start-hour must be between 0 and 23"));
                 }
             }
+            let parsed_agent_sync = match agent_sync {
+                Some(ref raw) => Some(AgentSyncScope::from_str_opt(raw).ok_or_else(|| {
+                    anyhow!("Invalid --agent-sync `{raw}` (expected bound-project or all)")
+                })?),
+                None => None,
+            };
             let client = DaemonClient::default_dir();
             if client.request(&RpcRequest::Ping).await.is_ok() {
                 match client
@@ -1661,16 +1711,18 @@ pub async fn cmd_config(cmd: ConfigCommand) -> Result<()> {
                         poll_seconds,
                         day_start_hour,
                         machine_name: machine.clone(),
+                        agent_sync_scope: parsed_agent_sync,
                     })
                     .await?
                 {
                     RpcMessage::Ok { .. } => {
                         let cfg = LocalConfig::load(&dir)?;
                         println!(
-                            "Updated config (poll_seconds={}s, day_start_hour={:02}:00, machine={})",
+                            "Updated config (poll_seconds={}s, day_start_hour={:02}:00, machine={}, agent_sync={})",
                             cfg.poll_seconds,
                             cfg.day_start_hour,
-                            resolve_machine_name(&cfg).as_deref().unwrap_or("-")
+                            resolve_machine_name(&cfg).as_deref().unwrap_or("-"),
+                            resolve_agent_sync_scope(&cfg).as_str(),
                         );
                         return Ok(());
                     }
@@ -1693,14 +1745,104 @@ pub async fn cmd_config(cmd: ConfigCommand) -> Result<()> {
                     cfg.machine_name = Some(trimmed.to_string());
                 }
             }
+            if let Some(scope) = parsed_agent_sync {
+                cfg.agent_sync_scope = scope;
+            }
             cfg.save(&dir)?;
             println!(
-                "Updated config (poll_seconds={}s, day_start_hour={:02}:00, machine={})",
+                "Updated config (poll_seconds={}s, day_start_hour={:02}:00, machine={}, agent_sync={})",
                 cfg.poll_seconds,
                 cfg.day_start_hour,
-                resolve_machine_name(&cfg).as_deref().unwrap_or("-")
+                resolve_machine_name(&cfg).as_deref().unwrap_or("-"),
+                resolve_agent_sync_scope(&cfg).as_str(),
             );
         }
+    }
+    Ok(())
+}
+
+pub fn should_block_unbound_add(
+    scope: AgentSyncScope,
+    require_project: bool,
+    has_resolved_target: bool,
+    has_agent_session: bool,
+) -> bool {
+    if has_resolved_target {
+        return false;
+    }
+    require_project || (scope == AgentSyncScope::BoundProject && has_agent_session)
+}
+
+pub async fn cmd_context(args: ContextArgs) -> Result<()> {
+    let cfg = LocalConfig::load(&config_dir()).unwrap_or_default();
+    let agent_sync_scope = resolve_agent_sync_scope(&cfg);
+    let snapshot = get_snapshot_with_sync(args.no_daemon, args.sync).await?;
+
+    let cwd = std::env::current_dir()?;
+    let repo = detect_repo(&cwd);
+    let matched_project = repo
+        .as_ref()
+        .and_then(|r| match_project_for_repo(r, &snapshot.settings.projects))
+        .cloned();
+
+    let has_project_library = matched_project.is_some();
+    let should_auto_sync = match agent_sync_scope {
+        AgentSyncScope::All => true,
+        AgentSyncScope::BoundProject => has_project_library,
+    };
+
+    let reason = if let Some(ref proj) = matched_project {
+        format!("Current directory is bound to YATD project `{}`.", proj.name)
+    } else if agent_sync_scope == AgentSyncScope::BoundProject {
+        if repo.is_some() {
+            "Git repository is not bound to any YATD project library and agentSyncScope=bound-project.".into()
+        } else {
+            "Current directory is outside any bound git repository and agentSyncScope=bound-project.".into()
+        }
+    } else {
+        "No bound project library found; agentSyncScope=all allows fallback to Global.".into()
+    };
+
+    if args.json {
+        let payload = serde_json::json!({
+            "cwd": cwd.display().to_string(),
+            "repo": repo.as_ref().map(|r| serde_json::json!({
+                "root": r.root.display().to_string(),
+                "name": r.repo_name,
+                "remote": r.remote_slug,
+            })),
+            "project": matched_project.as_ref().map(|p| serde_json::json!({
+                "dataSourceID": p.data_source_id,
+                "name": p.name,
+                "shortKey": p.short_key,
+            })),
+            "hasProjectLibrary": has_project_library,
+            "agentSyncScope": agent_sync_scope,
+            "shouldAutoSync": should_auto_sync,
+            "reason": reason,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!("CWD:                {}", cwd.display());
+        if let Some(ref r) = repo {
+            println!(
+                "Repo:               {} ({})",
+                r.repo_name,
+                r.remote_slug.as_deref().unwrap_or("no origin remote")
+            );
+        } else {
+            println!("Repo:               none");
+        }
+        println!(
+            "Bound project:      {}",
+            matched_project
+                .as_ref()
+                .map(|p| format!("{} ({})", p.name, p.data_source_id))
+                .unwrap_or_else(|| "none".into())
+        );
+        println!("Agent sync scope:   {}", agent_sync_scope.as_str());
+        println!("Should auto-sync:   {should_auto_sync}");
+        println!("Note:               {reason}");
     }
     Ok(())
 }

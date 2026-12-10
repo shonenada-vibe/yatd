@@ -830,6 +830,7 @@ export function BoardApp() {
         <SettingsModal
           authMode={store.authMode}
           pollSeconds={store.pollSeconds}
+          agentSyncScope={store.agentSyncScope}
           platform={store.platform}
           isSyncing={store.isSyncing}
           onClose={() => setShowSettings(false)}
@@ -837,6 +838,7 @@ export function BoardApp() {
           onInitLists={store.initLists}
           onCreateProject={store.createProject}
           onSetPollSeconds={store.setPollSeconds}
+          onSetAgentSyncScope={store.setAgentSyncScope}
         />
       )}
     </div>

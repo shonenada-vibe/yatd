@@ -9,8 +9,8 @@ pub mod store;
 
 pub use coding::{extract_id, tasks_from_query_response, NotionError};
 pub use config::{
-    config_dir, data_dir, detect_hostname, resolve_auth, resolve_machine_name, runtime_dir,
-    ConnectionMode, LocalConfig, ResolvedAuth,
+    config_dir, data_dir, detect_hostname, resolve_agent_sync_scope, resolve_auth,
+    resolve_machine_name, runtime_dir, AgentSyncScope, ConnectionMode, LocalConfig, ResolvedAuth,
 };
 pub use git::{detect_repo, match_project_for_repo, normalize_remote, RepoContext};
 pub use models::{
@@ -675,5 +675,34 @@ exit 1
         // Should return non-empty hostname on developer workstation unless both env & hostname fail
         let detected = resolve_machine_name(&auto_cfg);
         assert!(detected.as_deref().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn agent_sync_scope_parsing_and_config_round_trip() {
+        assert_eq!(AgentSyncScope::default(), AgentSyncScope::All);
+        assert_eq!(
+            AgentSyncScope::from_str_opt("bound-project"),
+            Some(AgentSyncScope::BoundProject)
+        );
+        assert_eq!(
+            AgentSyncScope::from_str_opt("bound"),
+            Some(AgentSyncScope::BoundProject)
+        );
+        assert_eq!(
+            AgentSyncScope::from_str_opt("all"),
+            Some(AgentSyncScope::All)
+        );
+        assert_eq!(AgentSyncScope::from_str_opt("nope"), None);
+
+        // Missing field in existing config.toml defaults cleanly to `all`
+        let legacy: LocalConfig = toml::from_str("poll_seconds = 30\n").unwrap();
+        assert_eq!(legacy.agent_sync_scope, AgentSyncScope::All);
+
+        let mut cfg = LocalConfig::default();
+        cfg.agent_sync_scope = AgentSyncScope::BoundProject;
+        let raw = toml::to_string_pretty(&cfg).unwrap();
+        assert!(raw.contains("agent_sync_scope = \"bound-project\""));
+        let decoded: LocalConfig = toml::from_str(&raw).unwrap();
+        assert_eq!(decoded.agent_sync_scope, AgentSyncScope::BoundProject);
     }
 }

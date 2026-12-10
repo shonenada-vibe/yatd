@@ -105,9 +105,11 @@ pub fn normalize_remote(raw: &str) -> Option<String> {
 pub fn match_project_for_repo<'a>(repo: &RepoContext, projects: &'a [Project]) -> Option<&'a Project> {
     if let Some(ref slug) = repo.remote_slug {
         if let Some(p) = projects.iter().find(|p| {
-            p.git_remotes
-                .iter()
-                .any(|r| r.eq_ignore_ascii_case(slug) || normalize_remote(r).as_deref() == Some(slug.as_str()))
+            p.kind == ProjectKind::Project
+                && p.git_remotes.iter().any(|r| {
+                    r.eq_ignore_ascii_case(slug)
+                        || normalize_remote(r).as_deref() == Some(slug.as_str())
+                })
         }) {
             return Some(p);
         }

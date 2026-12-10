@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import type {
   AgentSession,
+  AgentSyncScope,
   AuthMode,
   DaemonConnectionState,
   ProjectKind,
@@ -19,6 +20,7 @@ export function useYatdStore() {
   });
   const [authMode, setAuthMode] = useState<AuthMode>("none");
   const [pollSeconds, setPollSecondsState] = useState<number>(20);
+  const [agentSyncScope, setAgentSyncScopeState] = useState<AgentSyncScope>("all");
   const [resolvedMachine, setResolvedMachine] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -49,6 +51,7 @@ export function useYatdStore() {
       .then((cfg) => {
         if (!active) return;
         setPollSecondsState(cfg.pollSeconds);
+        setAgentSyncScopeState(cfg.agentSyncScope ?? "all");
         setResolvedMachine(cfg.resolvedMachine ?? cfg.machineName ?? null);
       })
       .catch(() => {
@@ -231,11 +234,22 @@ export function useYatdStore() {
     [runAction],
   );
 
+  const setAgentSyncScope = useCallback(
+    async (scope: AgentSyncScope) => {
+      const cfg = await runAction(() => window.yatd.setAgentSyncScope(scope));
+      if (cfg?.agentSyncScope) {
+        setAgentSyncScopeState(cfg.agentSyncScope);
+      }
+    },
+    [runAction],
+  );
+
   return {
     snapshot,
     connection,
     authMode,
     pollSeconds,
+    agentSyncScope,
     resolvedMachine,
     isSyncing,
     actionError,
@@ -256,5 +270,6 @@ export function useYatdStore() {
     initLists,
     createProject,
     setPollSeconds,
+    setAgentSyncScope,
   };
 }

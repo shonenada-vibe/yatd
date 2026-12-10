@@ -9,10 +9,11 @@ use clap::{Parser, Subcommand};
 use yatd_core::{config_dir, data_dir, runtime_dir};
 
 use commands::{
-    cmd_add, cmd_attach, cmd_auth, cmd_carry_over, cmd_complete, cmd_config, cmd_detach, cmd_edit,
-    cmd_ls, cmd_note, cmd_projects, cmd_reopen, cmd_rm, cmd_show, cmd_slice, cmd_start, cmd_status,
-    cmd_sync, AddArgs, AttachArgs, AuthCommand, ConfigCommand, DetachArgs, EditArgs, LsArgs,
-    NoteArgs, ProjectsCommand, ShowArgs, SliceArgs, StartArgs, StatusArgs, SyncArgs, TaskIdArgs,
+    cmd_add, cmd_attach, cmd_auth, cmd_carry_over, cmd_complete, cmd_config, cmd_context,
+    cmd_detach, cmd_edit, cmd_ls, cmd_note, cmd_projects, cmd_reopen, cmd_rm, cmd_show,
+    cmd_slice, cmd_start, cmd_status, cmd_sync, AddArgs, AttachArgs, AuthCommand, ConfigCommand,
+    ContextArgs, DetachArgs, EditArgs, LsArgs, NoteArgs, ProjectsCommand, ShowArgs, SliceArgs,
+    StartArgs, StatusArgs, SyncArgs, TaskIdArgs,
 };
 use herdr::{run_herdr_command, HerdrCommand};
 use ipc::{run_daemon, DaemonClient, RpcMessage, RpcRequest};
@@ -76,6 +77,8 @@ enum Command {
     Skill(SkillCommand),
     /// Sync now with Notion
     Sync(SyncArgs),
+    /// Inspect current directory's bound YATD project library & agent sync policy
+    Context(ContextArgs),
     /// Herdr workspace/pane helpers (spawn many independent panels)
     #[command(subcommand)]
     Herdr(HerdrCommand),
@@ -123,6 +126,7 @@ async fn main() -> Result<()> {
         Command::Config(sub) => cmd_config(sub).await,
         Command::Skill(sub) => run_skill_command(sub),
         Command::Sync(args) => cmd_sync(args).await,
+        Command::Context(args) => cmd_context(args).await,
         Command::Herdr(sub) => run_herdr_command(sub).await,
         Command::Daemon { stop, status } => {
             let client = DaemonClient::default_dir();
@@ -450,6 +454,7 @@ mod tests {
                 poll_seconds: Some(15),
                 day_start_hour: Some(5),
                 machine_name: Some("dev-mac".into()),
+                agent_sync_scope: Some(yatd_core::AgentSyncScope::BoundProject),
             })
             .unwrap()
         );
@@ -483,6 +488,7 @@ mod tests {
                 let val: serde_json::Value = serde_json::from_str(&msg).unwrap();
                 assert_eq!(val["pollSeconds"], 15);
                 assert_eq!(val["dayStartHour"], 5);
+                assert_eq!(val["agentSyncScope"], "bound-project");
             }
             other => panic!("unexpected get_config response: {other:?}"),
         }
@@ -1107,5 +1113,47 @@ mod tests {
         assert!(!transport.patch_paths.lock().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unbound_add_guardrail_respects_scope_and_explicit_target() {
+        use crate::commands::should_block_unbound_add;
+        use yatd_core::AgentSyncScope;
+
+        // BoundProject blocks agent-initiated adds when no target/project is bound
+        assert!(should_block_unbound_add(
+            AgentSyncScope::BoundProject,
+            false,
+            false,
+            true
+        ));
+        // BoundProject allows agent adds when a bound project or explicit flag resolved target
+        assert!(!should_block_unbound_add(
+            AgentSyncScope::BoundProject,
+            false,
+            true,
+            true
+        ));
+        // BoundProject allows plain human CLI adds without agent link flags
+        assert!(!should_block_unbound_add(
+            AgentSyncScope::BoundProject,
+            false,
+            false,
+            false
+        ));
+        // --require-project blocks any unresolved add regardless of scope
+        assert!(should_block_unbound_add(
+            AgentSyncScope::All,
+            true,
+            false,
+            false
+        ));
+        // Scope=All allows agent add fallback to Global when --require-project is not set
+        assert!(!should_block_unbound_add(
+            AgentSyncScope::All,
+            false,
+            false,
+            true
+        ));
     }
 }

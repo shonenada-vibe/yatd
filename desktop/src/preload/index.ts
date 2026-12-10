@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from "electron";
 
 import type {
   AgentSession,
+  AgentSyncScope,
   DaemonConnectionState,
   ProjectKind,
   QuickAddPayload,
@@ -35,6 +36,8 @@ const api: YatdBridge = {
     ipcRenderer.invoke("yatd:createProject", name, kind),
   getConfig: () => ipcRenderer.invoke("yatd:getConfig"),
   setPollSeconds: (pollSeconds: number) => ipcRenderer.invoke("yatd:setPollSeconds", pollSeconds),
+  setAgentSyncScope: (scope: AgentSyncScope) =>
+    ipcRenderer.invoke("yatd:setAgentSyncScope", scope),
   openExternal: (url: string) => ipcRenderer.invoke("yatd:openExternal", url),
   togglePanel: () => ipcRenderer.invoke("yatd:togglePanel"),
   openBoard: () => ipcRenderer.invoke("yatd:openBoard"),

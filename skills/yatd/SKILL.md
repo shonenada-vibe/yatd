@@ -20,10 +20,12 @@ yatd auth status
 
 ## Automatic Agent Task Sync
 
-When acting as an autonomous coding or task agent on substantial, actionable work (feature implementation, bug fixes, refactors, research deliverables, multi-step operations), keep YATD synchronized automatically. Skip trivial Q&A, pure explanations, or read-only lookups.
+When acting as an autonomous coding or task agent on substantial, actionable work (feature implementation, bug fixes, refactors, research deliverables, multi-step operations), keep YATD synchronized automatically only when allowed by the configured project scope:
 
-- **Avoid duplicates:** Check current tasks first with `yatd ls --all --done --sync --json` and reuse an existing matching task ID instead of creating a duplicate. If the lookup fails, do not blindly add another task. After an ambiguous write failure, check the existing task and pending sync before retrying.
-- **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects a bound git repo project and gracefully falls back to `Global`/default if unbound; do not pass `-p .` unless the repo is known to be bound). When starting execution, run `yatd start <ID> --wait --json` to set status `Started` and record the `Started` timestamp.
+- **Check project binding & sync policy first:** Run `yatd context --json`. If `shouldAutoSync` is `false` (for example, `agentSyncScope` is `bound-project` and the current directory has no associated YATD project task library), **skip automatic YATD task creation and management completely** unless the user explicitly asks to add/manage a YATD task.
+- **Skip trivial / small work:** Even inside a bound project, only track substantial multi-step work. Do not create tasks for trivial Q&A, pure explanations, quick one-line edits, or simple commands (such as `git commit`).
+- **Avoid duplicates:** Check current tasks first (prefer `yatd ls -p . --done --sync --json` when bound, or `yatd ls --all --done --sync --json`) and reuse an existing matching task ID instead of creating a duplicate. If the lookup fails, do not blindly add another task. After an ambiguous write failure, check the existing task and pending sync before retrying.
+- **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects a bound git repo project; with `agent_sync_scope = "bound-project"`, agent-linked adds outside a bound project will fail safely instead of polluting `Global`). When starting execution, run `yatd start <ID> --wait --json` to set status `Started` and record the `Started` timestamp.
 - **Link your agent session & machine:** Pass `--agent <agent> --session <conversation-or-thread-id> [--model <model>]` on `add`, `start`, or `sub` — or run `yatd attach <ID> --agent <agent> --session <id> [--model <model>] --wait --json` whenever an agent joins or works on an existing task. `machine` is auto-populated from `YATD_MACHINE`, `config.toml`, or the OS hostname (and multiple agents/machines can be attached to the same task; `--thread` aliases `--session`, and `CODEX_THREAD_ID` / `CLAUDE_SESSION_ID` / `GROK_SESSION_ID` / `YATD_*` env vars are detected automatically when present).
 - **On subtasks & confirmation items:** When working on a large requirement that spawns subtasks or items needing user confirmation, create subtasks under the parent task with `yatd sub <PARENT_ID> "<title>" --wait --json` (or `yatd sub <PARENT_ID> "<title>" --status review --note "<what to confirm>" --wait --json` to surface it in **Needs Me**). Both `sub` and `subtask` alias `slice` and work on any Daily or Long-term parent.
 - **On blocked / review:** Update status with `yatd status <ID> blocked --note "<reason>" --wait --json` or `yatd status <ID> review --note "<summary>" --wait --json`.
@@ -47,6 +49,7 @@ yatd ls --agent codex --json           # Filter by linked agent name
 yatd ls --machine mac-mini --json      # Filter by linked machine hostname
 yatd show <ID> --sync --json           # Full task details, linked agent sessions, parent, and child slices
 yatd projects list --json              # List available projects and short keys
+yatd context --json                    # Check bound project library & shouldAutoSync policy
 ```
 
 Task IDs accept the `shortId` (e.g. `YATD-12` or `550e84`), unique hex prefix, or full UUID.
@@ -61,6 +64,7 @@ yatd add "Ship v2 milestone" --long-term --due 2026-12-20 --wait --json
 yatd add "Renew domain" -g --wait --json                    # Global list
 yatd add "Buy coffee beans" -P --wait --json                # Personal list
 yatd add "Write migration" -p backend --notes "Add index" --wait --json
+yatd add "Build feature" --require-project --wait --json    # fail if cwd has no bound project
 yatd sub <PARENT_ID> "Write token tests" --wait --json      # 1-day subtask under any parent
 yatd sub <PARENT_ID> "Confirm API fields" --status review --note "Check payload" --wait --json
 yatd slice <PARENT_ID> "Write token tests" --wait --json    # alias of `sub`
@@ -103,9 +107,10 @@ yatd rm <ID> --wait --json
 ```sh
 yatd sync --json                       # delta sync with Notion
 yatd sync --full --json                # full reconcile across all Notion databases
-yatd config show --json                # inspect masked auth mode, pollSeconds, dayStartHour, resolvedMachine
+yatd config show --json                # inspect masked auth mode, pollSeconds, dayStartHour, resolvedMachine, agentSyncScope
 yatd config set --poll-seconds 15      # tune daemon background sync interval (min 5s)
 yatd config set --machine mac-mini     # override auto-detected OS hostname ("auto" resets)
+yatd config set --agent-sync bound-project   # only auto-sync in repos with a bound project ("all" allows Global fallback)
 ```
 
 ## 7. Guardrails

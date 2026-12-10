@@ -94,6 +94,7 @@ export type TaskChange =
   | { type: "agentSessions"; value: AgentSession[] };
 
 export type AuthMode = "token" | "ntn" | "none";
+export type AgentSyncScope = "all" | "bound-project";
 
 export interface DaemonConnectionState {
   connected: boolean;
@@ -106,6 +107,7 @@ export interface DaemonConfig {
   authMode?: AuthMode;
   machineName?: string | null;
   resolvedMachine?: string | null;
+  agentSyncScope?: AgentSyncScope;
 }
 
 export interface QuickAddPayload {
@@ -145,6 +147,7 @@ export interface YatdBridge {
   createProject: (name: string, kind?: ProjectKind) => Promise<StoreSnapshot>;
   getConfig: () => Promise<DaemonConfig>;
   setPollSeconds: (pollSeconds: number) => Promise<DaemonConfig>;
+  setAgentSyncScope: (scope: AgentSyncScope) => Promise<DaemonConfig>;
   openExternal: (url: string) => Promise<void>;
   togglePanel: () => Promise<void>;
   openBoard: () => Promise<void>;

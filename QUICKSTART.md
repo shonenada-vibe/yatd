@@ -161,10 +161,11 @@ Add this block to each file (if a file already contains your own instructions, *
 ```markdown
 # YATD Task Synchronization
 
-Keep the user's shared YATD (Notion) task database synchronized via the `yatd` CLI whenever working on substantial, actionable tasks (feature work, bug fixes, refactors, multi-step operations). Skip trivial Q&A or read-only lookups. Refer to the `yatd` skill (`SKILL.md`) for full CLI details.
+Keep the user's shared YATD (Notion) task database synchronized via the `yatd` CLI whenever working on substantial, actionable tasks (feature work, bug fixes, refactors, multi-step operations) **when allowed by the configured project scope**. Skip trivial Q&A, one-line edits, quick commands (e.g. `git commit`), or read-only lookups. Refer to the `yatd` skill (`SKILL.md`) for full CLI details.
 
-- **Avoid duplicates:** Check open tasks first with `yatd ls --all --done --sync --json`. Reuse a matching task ID if one already exists.
-- **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects bound git repos and falls back to `Global`/default), then mark it active with `yatd start <ID> --wait --json`. For subtasks (including items needing user confirmation), use `yatd sub <PARENT_ID> "<title>" --status review --note "<what to confirm>" --wait --json` (or `yatd sub <PARENT_ID> "<title>" --wait --json`).
+- **Check project binding first:** Run `yatd context --json`. If `shouldAutoSync` is `false` (for example, `agentSyncScope` is `bound-project` and the current directory has no associated YATD project task library), **skip automatic YATD task creation and management completely** unless the user explicitly asks to add/manage a task.
+- **Avoid duplicates:** Check open tasks first (prefer `yatd ls -p . --done --sync --json` when bound, or `yatd ls --all --done --sync --json`). Reuse a matching task ID if one already exists.
+- **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects bound git repos), then mark it active with `yatd start <ID> --wait --json`. For subtasks (including items needing user confirmation), use `yatd sub <PARENT_ID> "<title>" --status review --note "<what to confirm>" --wait --json` (or `yatd sub <PARENT_ID> "<title>" --wait --json`).
 - **Agent session & machine tracking:** Link the active agent (`--agent`), conversation/thread ID (`--session`), and model (`--model`) on `add`/`start`/`sub` or via `yatd attach <ID> --agent <name> --session <id> [--model <model>] --wait --json`. Multiple agents/machines can be attached per task; `machine` defaults automatically to `YATD_MACHINE`, `config.toml`, or the OS hostname.
 - **On blocked / review:** Update with `yatd status <ID> blocked --note "<reason>" --wait --json` or `yatd status <ID> review --note "<summary>" --wait --json`.
 - **On completion:** Once verified, mark the task complete with `yatd done <ID> --wait --json`.
@@ -180,10 +181,11 @@ mkdir -p ~/.gemini/config ~/.codex ~/.grok ~/.claude
 cat <<'EOF' >> ~/.gemini/GEMINI.md
 # YATD Task Synchronization
 
-Keep the user's shared YATD (Notion) task database synchronized via the `yatd` CLI whenever working on substantial, actionable tasks (feature work, bug fixes, refactors, multi-step operations). Skip trivial Q&A or read-only lookups. Refer to the `yatd` skill (`SKILL.md`) for full CLI details.
+Keep the user's shared YATD (Notion) task database synchronized via the `yatd` CLI whenever working on substantial, actionable tasks (feature work, bug fixes, refactors, multi-step operations) **when allowed by the configured project scope**. Skip trivial Q&A, one-line edits, quick commands (e.g. `git commit`), or read-only lookups. Refer to the `yatd` skill (`SKILL.md`) for full CLI details.
 
-- **Avoid duplicates:** Check open tasks first with `yatd ls --all --done --sync --json`. Reuse a matching task ID if one already exists.
-- **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects bound git repos and falls back to `Global`/default), then mark it active with `yatd start <ID> --wait --json`. For subtasks (including items needing user confirmation), use `yatd sub <PARENT_ID> "<title>" --status review --note "<what to confirm>" --wait --json` (or `yatd sub <PARENT_ID> "<title>" --wait --json`).
+- **Check project binding first:** Run `yatd context --json`. If `shouldAutoSync` is `false` (for example, `agentSyncScope` is `bound-project` and the current directory has no associated YATD project task library), **skip automatic YATD task creation and management completely** unless the user explicitly asks to add/manage a task.
+- **Avoid duplicates:** Check open tasks first (prefer `yatd ls -p . --done --sync --json` when bound, or `yatd ls --all --done --sync --json`). Reuse a matching task ID if one already exists.
+- **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects bound git repos), then mark it active with `yatd start <ID> --wait --json`. For subtasks (including items needing user confirmation), use `yatd sub <PARENT_ID> "<title>" --status review --note "<what to confirm>" --wait --json` (or `yatd sub <PARENT_ID> "<title>" --wait --json`).
 - **Agent session & machine tracking:** Link the active agent (`--agent`), conversation/thread ID (`--session`), and model (`--model`) on `add`/`start`/`sub` or via `yatd attach <ID> --agent <name> --session <id> [--model <model>] --wait --json`. Multiple agents/machines can be attached per task; `machine` defaults automatically to `YATD_MACHINE`, `config.toml`, or the OS hostname.
 - **On blocked / review:** Update with `yatd status <ID> blocked --note "<reason>" --wait --json` or `yatd status <ID> review --note "<summary>" --wait --json`.
 - **On completion:** Once verified, mark the task complete with `yatd done <ID> --wait --json`.
@@ -221,6 +223,7 @@ prefix_rule(pattern=["yatd", "auth", "status"], decision="allow")
 prefix_rule(pattern=["yatd", "config", "show"], decision="allow")
 prefix_rule(pattern=["yatd", "attach"], decision="allow")
 prefix_rule(pattern=["yatd", "detach"], decision="allow")
+prefix_rule(pattern=["yatd", "context"], decision="allow")
 ```
 
 ---
@@ -228,6 +231,8 @@ prefix_rule(pattern=["yatd", "detach"], decision="allow")
 ## 4. Everyday CLI Cheatsheet
 
 ```sh
+yatd context --json                                    # check bound project library & shouldAutoSync policy
+yatd config set --agent-sync bound-project             # restrict agents to repos with a bound project library
 yatd ls --all --json                                  # list all open tasks
 yatd ls --agent codex --machine mac-mini --json       # filter by linked agent / machine
 yatd add "Implement feature X !h" --wait --json       # add task (auto-detects bound repo or Global)

@@ -1,6 +1,6 @@
 ---
 name: yatd
-description: Manage and automatically synchronize YATD (Yet Another ToDo) tasks with the user's shared Notion task database using the `yatd` CLI. Check `yatd context --json` first: when the current repo has a bound project library, track both questions/Q&A and short or long tasks; when no project is bound, track only actionable tasks and skip Q&A completely. Always update/complete tracked tasks via `yatd done` or `yatd status` when finished.
+description: Manage and automatically synchronize YATD (Yet Another ToDo) tasks with the user's shared Notion task database using the `yatd` CLI. Check `yatd context --json` first: when the current repo has a bound project library, track both questions/Q&A and short or long tasks; when no project is bound, track only actionable tasks and skip Q&A completely. When finishing work, set the task status to `review` by default (`yatd status <ID> review`) — never automatically mark a task `done` unless the user explicitly tells you to.
 ---
 
 # YATD CLI Skill
@@ -28,8 +28,8 @@ Always check `yatd context --json` before starting work and apply this exact pol
 - **On task creation / start:** Create the task with `yatd add "<concise title>" --wait --json` (omit `-p` so `yatd` auto-detects a bound git repo project; with `agent_sync_scope = "bound-project"`, agent-linked adds outside a bound project will fail safely instead of polluting `Global`). When starting execution, run `yatd start <ID> --wait --json` to set status `Started` and record the `Started` timestamp.
 - **Link your agent session & machine:** Pass `--agent <agent> --session <conversation-or-thread-id> [--model <model>]` on `add`, `start`, or `sub` — or run `yatd attach <ID> --agent <agent> --session <id> [--model <model>] --wait --json` whenever an agent joins or works on an existing task. `machine` is auto-populated from `YATD_MACHINE`, `config.toml`, or the OS hostname (and multiple agents/machines can be attached to the same task; `--thread` aliases `--session`, and `CODEX_THREAD_ID` / `CLAUDE_SESSION_ID` / `GROK_SESSION_ID` / `YATD_*` env vars are detected automatically when present).
 - **On subtasks & confirmation items:** When working on a large requirement that spawns subtasks or items needing user confirmation, create subtasks under the parent task with `yatd sub <PARENT_ID> "<title>" --wait --json` (or `yatd sub <PARENT_ID> "<title>" --status review --note "<what to confirm>" --wait --json` to surface it in **Needs Me**). Both `sub` and `subtask` alias `slice` and work on any Daily or Long-term parent.
-- **On blocked / review:** Update status with `yatd status <ID> blocked --note "<reason>" --wait --json` or `yatd status <ID> review --note "<summary>" --wait --json`.
-- **On completion (required before finishing):** Always update the tracked task or bound-project question before ending the turn — run `yatd done <ID> --wait --json` once answered/verified so `Done` and `Finished` sync to Notion, or `yatd status <ID> blocked|review --note "<summary>" --wait --json` if user input or follow-up is still needed.
+- **On blocked:** Update status with `yatd status <ID> blocked --note "<reason>" --wait --json`.
+- **On finishing work (default to `review`, NEVER auto-`done`):** Before ending the turn once work is implemented/verified or a tracked question is answered, move the task to `Review` with `yatd status <ID> review --note "<concise summary>" --wait --json`. **Do NOT run `yatd done <ID>` or `yatd status <ID> done` automatically** — only mark a task `Done` when the user explicitly asks to complete/close it.
 - **Sandbox execution:** `yatd` connects to the host daemon (`~/.yatd/ipc.sock`) and local YATD data dir (`~/Library/Application Support/yatd` on macOS). When running inside a sandboxed agent (Codex, Antigravity, etc.), execute `yatd` outside the sandbox (escalated/host permissions) so IPC and Notion sync succeed.
 - **Fail gracefully:** If `yatd` is unavailable, unauthenticated, or offline, warn briefly and continue the user's work without blocking.
 
@@ -88,6 +88,8 @@ yatd done <ID> --wait --json
 yatd reopen <ID> --wait --json
 yatd attach <ID> --agent antigravity-cli --session <CONVERSATION_ID> --model gemini-2.5-pro --wait --json
 yatd detach <ID> --session <CONVERSATION_ID> --wait --json
+yatd --resume <ID>                     # launch/resume the linked agent CLI session
+yatd resume <ID> --agent codex --print # print or filter resume command (`--index`, `--session`)
 yatd edit <ID> --title "New title" --priority high --horizon daily --due 2026-12-10 --wait --json
 yatd note <ID> "Updated context" --wait --json
 yatd carry-over <ID> --wait --json
@@ -116,6 +118,7 @@ yatd config set --agent-sync bound-project   # only auto-sync in repos with a bo
 ## 7. Guardrails
 
 - Always use `--json` when reading or updating tasks from an agent.
+- **Never** automatically mark a task `Done` (`yatd done` / `yatd status <ID> done`); default to `yatd status <ID> review --note "<summary>" --wait --json` unless the user explicitly instructs you to mark it done.
 - Always use `--wait` on mutating commands (`add`, `slice`, `status`, `start`, `attach`, `detach`, `done`, `reopen`, `edit`, `note`, `carry-over`, `rm`) on headless or ephemeral machines so changes reach Notion immediately instead of sitting only in the local queue.
 - Never leak or print Notion tokens (`config.toml` or `YATD_NOTION_TOKEN`).
 - Verify task IDs with `yatd ls` or `yatd show` before calling `yatd rm`.

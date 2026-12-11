@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   CalendarClock,
+  ChevronDown,
+  ChevronRight,
   FolderKanban,
   Globe,
   Home,
@@ -40,6 +42,7 @@ type SidebarView =
 type DailyFilter = "all" | "needs_me" | "started";
 
 const SIDEBAR_STORAGE_KEY = "yatd.sidebarHidden";
+const DONE_TODAY_STORAGE_KEY = "yatd.doneTodayCollapsed";
 
 export function BoardApp() {
   const store = useYatdStore();
@@ -48,6 +51,13 @@ export function BoardApp() {
   const [sidebarHidden, setSidebarHidden] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [doneTodayCollapsed, setDoneTodayCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(DONE_TODAY_STORAGE_KEY) === "1";
     } catch {
       return false;
     }
@@ -70,6 +80,14 @@ export function BoardApp() {
       // Ignore storage failures
     }
   }, [sidebarHidden]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(DONE_TODAY_STORAGE_KEY, doneTodayCollapsed ? "1" : "0");
+    } catch {
+      // Ignore storage failures
+    }
+  }, [doneTodayCollapsed]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -356,6 +374,34 @@ export function BoardApp() {
     getRootTasksForList(list).map((task) =>
       renderTaskNode(task, showProjectBadge, false, true, new Set()),
     );
+
+  const renderDoneTodaySection = (showProjectBadge: boolean) => {
+    if (scopedDoneToday.length === 0) return null;
+    return (
+      <>
+        <button
+          type="button"
+          className="section-toggle-header"
+          aria-expanded={!doneTodayCollapsed}
+          title={doneTodayCollapsed ? "Show completed tasks" : "Hide completed tasks"}
+          onClick={() => setDoneTodayCollapsed((v) => !v)}
+        >
+          <span className="section-toggle-left">
+            {doneTodayCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+            <span>Done Today ({scopedDoneToday.length})</span>
+          </span>
+          <span className="section-toggle-hint">
+            {doneTodayCollapsed ? "Show" : "Hide"}
+          </span>
+        </button>
+        {!doneTodayCollapsed && (
+          <div className="task-list">
+            {renderTaskTree(scopedDoneToday, showProjectBadge)}
+          </div>
+        )}
+      </>
+    );
+  };
 
   const sidebarShortcut = store.platform === "darwin" ? "⌘\\" : "Ctrl+\\";
 
@@ -714,16 +760,7 @@ export function BoardApp() {
                   </div>
                 )}
 
-                {scopedDoneToday.length > 0 && (
-                  <>
-                    <div className="nav-section-header" style={{ paddingLeft: 0 }}>
-                      <span>Done Today ({scopedDoneToday.length})</span>
-                    </div>
-                    <div className="task-list">
-                      {renderTaskTree(scopedDoneToday, false)}
-                    </div>
-                  </>
-                )}
+                {renderDoneTodaySection(false)}
               </section>
 
               <section className="column-card">
@@ -792,16 +829,7 @@ export function BoardApp() {
                 </div>
               )}
 
-              {scopedDoneToday.length > 0 && (
-                <>
-                  <div className="nav-section-header" style={{ paddingLeft: 0 }}>
-                    <span>Done Today ({scopedDoneToday.length})</span>
-                  </div>
-                  <div className="task-list">
-                    {renderTaskTree(scopedDoneToday, view.kind === "today")}
-                  </div>
-                </>
-              )}
+              {renderDoneTodaySection(view.kind === "today")}
             </section>
           )}
         </div>

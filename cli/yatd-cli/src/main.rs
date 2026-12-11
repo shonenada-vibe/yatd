@@ -10,10 +10,10 @@ use yatd_core::{config_dir, data_dir, runtime_dir};
 
 use commands::{
     cmd_add, cmd_attach, cmd_auth, cmd_carry_over, cmd_complete, cmd_config, cmd_context,
-    cmd_detach, cmd_edit, cmd_ls, cmd_note, cmd_projects, cmd_reopen, cmd_rm, cmd_show,
-    cmd_slice, cmd_start, cmd_status, cmd_sync, AddArgs, AttachArgs, AuthCommand, ConfigCommand,
-    ContextArgs, DetachArgs, EditArgs, LsArgs, NoteArgs, ProjectsCommand, ShowArgs, SliceArgs,
-    StartArgs, StatusArgs, SyncArgs, TaskIdArgs,
+    cmd_detach, cmd_edit, cmd_ls, cmd_note, cmd_projects, cmd_reopen, cmd_resume, cmd_rm,
+    cmd_show, cmd_slice, cmd_start, cmd_status, cmd_sync, AddArgs, AttachArgs, AuthCommand,
+    ConfigCommand, ContextArgs, DetachArgs, EditArgs, LsArgs, NoteArgs, ProjectsCommand,
+    ResumeArgs, ShowArgs, SliceArgs, StartArgs, StatusArgs, SyncArgs, TaskIdArgs,
 };
 use herdr::{run_herdr_command, HerdrCommand};
 use ipc::{run_daemon, DaemonClient, RpcMessage, RpcRequest};
@@ -23,6 +23,10 @@ use tui::{run_tui, TuiArgs};
 #[derive(Parser, Debug)]
 #[command(name = "yatd", version, about = "YATD — cross-machine Notion task manager & Herdr multi-pane plugin")]
 struct Cli {
+    /// Resume the agent session/thread/conversation linked to a task ID (shortcut for `yatd resume <ID>`)
+    #[arg(short = 'r', long = "resume", value_name = "TASK_ID")]
+    resume: Option<String>,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -77,6 +81,8 @@ enum Command {
     Skill(SkillCommand),
     /// Sync now with Notion
     Sync(SyncArgs),
+    /// Resume the agent CLI for a task's linked session/thread/conversation
+    Resume(ResumeArgs),
     /// Inspect current directory's bound YATD project library & agent sync policy
     Context(ContextArgs),
     /// Herdr workspace/pane helpers (spawn many independent panels)
@@ -94,6 +100,14 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(task_id) = cli.resume {
+        if cli.command.is_some() {
+            return Err(anyhow!(
+                "`--resume` cannot be combined with a subcommand; use `yatd resume <ID> ...`"
+            ));
+        }
+        return cmd_resume(ResumeArgs::from_task_id(task_id)).await;
+    }
     let cmd = cli.command.unwrap_or_else(|| {
         Command::Tui(TuiArgs {
             project: None,
@@ -126,6 +140,7 @@ async fn main() -> Result<()> {
         Command::Config(sub) => cmd_config(sub).await,
         Command::Skill(sub) => run_skill_command(sub),
         Command::Sync(args) => cmd_sync(args).await,
+        Command::Resume(args) => cmd_resume(args).await,
         Command::Context(args) => cmd_context(args).await,
         Command::Herdr(sub) => run_herdr_command(sub).await,
         Command::Daemon { stop, status } => {
@@ -1155,5 +1170,159 @@ mod tests {
             false,
             true
         ));
+    }
+
+    #[test]
+    fn cli_parses_top_level_resume_flag_and_subcommand() {
+        use clap::Parser;
+        use crate::{Cli, Command};
+
+        let bare = Cli::try_parse_from(["yatd"]).unwrap();
+        assert!(bare.resume.is_none());
+        assert!(bare.command.is_none());
+
+        let long_flag = Cli::try_parse_from(["yatd", "--resume", "linksee-27"]).unwrap();
+        assert_eq!(long_flag.resume.as_deref(), Some("linksee-27"));
+        assert!(long_flag.command.is_none());
+
+        let short_flag = Cli::try_parse_from(["yatd", "-r", "YATD-14"]).unwrap();
+        assert_eq!(short_flag.resume.as_deref(), Some("YATD-14"));
+        assert!(short_flag.command.is_none());
+
+        let sub = Cli::try_parse_from([
+            "yatd",
+            "resume",
+            "linksee-27",
+            "--agent",
+            "codex",
+            "--print",
+            "--",
+            "--no-alt-screen",
+        ])
+        .unwrap();
+        assert!(sub.resume.is_none());
+        match sub.command {
+            Some(Command::Resume(args)) => {
+                assert_eq!(args.id, "linksee-27");
+                assert_eq!(args.agent.as_deref(), Some("codex"));
+                assert!(args.print);
+                assert_eq!(args.extra_args, vec!["--no-alt-screen"]);
+            }
+            other => panic!("expected Command::Resume, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_resume_command_maps_codex_agy_grok_claude() {
+        use crate::commands::build_resume_command;
+        use yatd_core::AgentSession;
+
+        let codex = build_resume_command(
+            &AgentSession {
+                agent: "codex".into(),
+                session_id: "01a25e5a-3e18".into(),
+                machine: None,
+                model: None,
+            },
+            &["--no-alt-screen".into()],
+        )
+        .unwrap();
+        assert_eq!(codex.program, "codex");
+        assert_eq!(
+            codex.args,
+            vec!["resume", "01a25e5a-3e18", "--no-alt-screen"]
+        );
+
+        for agy_name in ["antigravity", "antigravity-cli", "antigravity-ide", "agy"] {
+            let cmd = build_resume_command(
+                &AgentSession {
+                    agent: agy_name.into(),
+                    session_id: "6109b212-c8b0".into(),
+                    machine: None,
+                    model: None,
+                },
+                &[],
+            )
+            .unwrap();
+            assert_eq!(cmd.program, "agy");
+            assert_eq!(cmd.args, vec!["--resume", "6109b212-c8b0"]);
+        }
+
+        let grok = build_resume_command(
+            &AgentSession {
+                agent: "grok".into(),
+                session_id: "grok-123".into(),
+                machine: None,
+                model: None,
+            },
+            &[],
+        )
+        .unwrap();
+        assert_eq!(grok.program, "grok");
+        assert_eq!(grok.args, vec!["--resume", "grok-123"]);
+
+        let claude = build_resume_command(
+            &AgentSession {
+                agent: "claude".into(),
+                session_id: "cl-456".into(),
+                machine: None,
+                model: None,
+            },
+            &[],
+        )
+        .unwrap();
+        assert_eq!(claude.program, "claude");
+        assert_eq!(claude.args, vec!["--resume", "cl-456"]);
+
+        let err = build_resume_command(
+            &AgentSession {
+                agent: "unknown-agent".into(),
+                session_id: "abc".into(),
+                machine: None,
+                model: None,
+            },
+            &[],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Unsupported agent"));
+    }
+
+    #[test]
+    fn filter_and_default_resume_session_prefers_current_machine() {
+        use crate::commands::{default_session_index, filter_resume_sessions};
+        use yatd_core::AgentSession;
+
+        let sessions = vec![
+            AgentSession {
+                agent: "antigravity-cli".into(),
+                session_id: "conv-remote".into(),
+                machine: Some("cloud-box".into()),
+                model: None,
+            },
+            AgentSession {
+                agent: "codex".into(),
+                session_id: "thr-local".into(),
+                machine: Some("mac-mini".into()),
+                model: None,
+            },
+            AgentSession {
+                agent: "antigravity".into(),
+                session_id: "conv-local-2".into(),
+                machine: Some("mac-mini".into()),
+                model: None,
+            },
+        ];
+
+        let agy_only = filter_resume_sessions(&sessions, Some("agy"), None);
+        assert_eq!(agy_only.len(), 2);
+
+        let prefix_only = filter_resume_sessions(&sessions, None, Some("thr-loc"));
+        assert_eq!(prefix_only.len(), 1);
+        assert_eq!(prefix_only[0].session_id, "thr-local");
+
+        let all_refs: Vec<&AgentSession> = sessions.iter().collect();
+        assert_eq!(default_session_index(&all_refs, Some("mac-mini")), 2);
+        assert_eq!(default_session_index(&all_refs, Some("cloud-box")), 0);
+        assert_eq!(default_session_index(&all_refs, Some("other")), 2);
     }
 }

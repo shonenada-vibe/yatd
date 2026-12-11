@@ -1,4 +1,7 @@
 use std::collections::{HashMap, HashSet};
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+use std::process::Command as ProcessCommand;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
@@ -358,6 +361,48 @@ pub struct EditArgs {
     /// Emit JSON
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ResumeArgs {
+    /// Task ID (short ID, hex prefix, or full UUID)
+    pub id: String,
+    /// Filter to a specific agent name if multiple sessions are linked
+    #[arg(long)]
+    pub agent: Option<String>,
+    /// Filter to a specific session/thread/conversation ID (exact or prefix)
+    #[arg(long, visible_alias = "thread")]
+    pub session: Option<String>,
+    /// Pick the 1-based session index directly when multiple sessions are linked
+    #[arg(long)]
+    pub index: Option<usize>,
+    /// Sync with Notion before looking up the task
+    #[arg(long)]
+    pub sync: bool,
+    /// Bypass daemon and read local cache directly
+    #[arg(long)]
+    pub no_daemon: bool,
+    /// Print the resolved agent resume command without executing it
+    #[arg(long, visible_alias = "dry-run")]
+    pub print: bool,
+    /// Extra trailing arguments passed through to the agent CLI (after `--`)
+    #[arg(last = true)]
+    pub extra_args: Vec<String>,
+}
+
+impl ResumeArgs {
+    pub fn from_task_id(id: String) -> Self {
+        Self {
+            id,
+            agent: None,
+            session: None,
+            index: None,
+            sync: false,
+            no_daemon: false,
+            print: false,
+            extra_args: Vec::new(),
+        }
+    }
 }
 
 #[derive(Args, Debug)]
@@ -1872,4 +1917,316 @@ fn format_agent_summary(task: &TodoTask) -> String {
 
 pub fn format_time_short(dt: chrono::DateTime<Utc>) -> String {
     dt.with_timezone(&Local).format("%H:%M").to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeCommand {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+impl ResumeCommand {
+    pub fn display_line(&self) -> String {
+        let mut parts = Vec::with_capacity(1 + self.args.len());
+        parts.push(shell_quote(&self.program));
+        for a in &self.args {
+            parts.push(shell_quote(a));
+        }
+        parts.join(" ")
+    }
+}
+
+fn shell_quote(arg: &str) -> String {
+    if arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\' | '$' | '`'))
+    {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    } else {
+        arg.to_string()
+    }
+}
+
+fn canonical_agent_family(agent: &str) -> &'static str {
+    match agent.trim().to_ascii_lowercase().as_str() {
+        "codex" | "codex-cli" => "codex",
+        "agy" | "agy-cli" | "antigravity" | "antigravity-cli" | "antigravity-ide" => "agy",
+        "grok" | "grok-cli" | "grok-build" => "grok",
+        "claude" | "claude-code" | "claude-cli" => "claude",
+        _ => "",
+    }
+}
+
+pub fn build_resume_command(session: &AgentSession, extra_args: &[String]) -> Result<ResumeCommand> {
+    let sid = session.session_id.trim();
+    if sid.is_empty() {
+        return Err(anyhow!(
+            "Linked agent `{}` entry has an empty sessionId",
+            session.agent
+        ));
+    }
+    let family = canonical_agent_family(&session.agent);
+    let (program, mut args) = match family {
+        "codex" => ("codex", vec!["resume".to_string(), sid.to_string()]),
+        "agy" => ("agy", vec!["--resume".to_string(), sid.to_string()]),
+        "grok" => ("grok", vec!["--resume".to_string(), sid.to_string()]),
+        "claude" => ("claude", vec!["--resume".to_string(), sid.to_string()]),
+        _ => {
+            return Err(anyhow!(
+                "Unsupported agent `{}` for `yatd resume` (session `{sid}`). Supported agents: codex, agy / antigravity, grok, claude.",
+                session.agent
+            ));
+        }
+    };
+    args.extend(extra_args.iter().cloned());
+    Ok(ResumeCommand {
+        program: program.to_string(),
+        args,
+    })
+}
+
+pub fn filter_resume_sessions<'a>(
+    sessions: &'a [AgentSession],
+    agent: Option<&str>,
+    session: Option<&str>,
+) -> Vec<&'a AgentSession> {
+    let agent_filter = agent.map(str::trim).filter(|s| !s.is_empty());
+    let session_filter = session.map(str::trim).filter(|s| !s.is_empty());
+
+    sessions
+        .iter()
+        .filter(|s| {
+            let agent_ok = agent_filter.is_none_or(|af| {
+                if s.agent.eq_ignore_ascii_case(af) {
+                    return true;
+                }
+                let wanted_family = canonical_agent_family(af);
+                !wanted_family.is_empty() && wanted_family == canonical_agent_family(&s.agent)
+            });
+            let session_ok = session_filter.is_none_or(|sf| {
+                let sl = s.session_id.to_ascii_lowercase();
+                let fl = sf.to_ascii_lowercase();
+                sl == fl || sl.starts_with(&fl)
+            });
+            agent_ok && session_ok
+        })
+        .collect()
+}
+
+pub fn default_session_index(sessions: &[&AgentSession], current_machine: Option<&str>) -> usize {
+    if let Some(cur) = current_machine.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(pos) = sessions.iter().rposition(|s| {
+            s.machine
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case(cur))
+        }) {
+            return pos;
+        }
+    }
+    sessions.len().saturating_sub(1)
+}
+
+fn resolve_agent_executable(program: &str) -> PathBuf {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(program);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+
+    let mut fallbacks = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        fallbacks.push(home.join(".local/bin").join(program));
+        fallbacks.push(home.join(".grok/bin").join(program));
+    }
+    fallbacks.push(PathBuf::from("/opt/homebrew/bin").join(program));
+    fallbacks.push(PathBuf::from("/usr/local/bin").join(program));
+
+    if let Some(found) = fallbacks.into_iter().find(|p| p.is_file()) {
+        return found;
+    }
+
+    PathBuf::from(program)
+}
+
+fn format_session_choice(idx: usize, s: &AgentSession, current_machine: Option<&str>, is_default: bool) -> String {
+    let mut parts = vec![s.agent.clone()];
+    if let Some(ref model) = s.model {
+        parts.push(model.clone());
+    }
+    if let Some(ref machine) = s.machine {
+        let on_here = current_machine.is_some_and(|cm| machine.eq_ignore_ascii_case(cm));
+        if on_here {
+            parts.push(format!("{machine} (this machine)"));
+        } else {
+            parts.push(machine.clone());
+        }
+    }
+    let marker = if is_default { " [default]" } else { "" };
+    format!("  [{}] {}  ({}){marker}", idx + 1, parts.join(" · "), s.session_id)
+}
+
+pub async fn cmd_resume(args: ResumeArgs) -> Result<()> {
+    let cfg = LocalConfig::load(&config_dir()).unwrap_or_default();
+    let current_machine = resolve_machine_name(&cfg);
+
+    let snapshot = get_snapshot_with_sync(args.no_daemon, args.sync).await?;
+    let mut task = LocalStore::from_snapshot(snapshot).find_task_by_ref(&args.id);
+    if task.is_none() && !args.sync && !args.no_daemon {
+        if let Ok(fresh) = get_snapshot_with_sync(false, true).await {
+            task = LocalStore::from_snapshot(fresh).find_task_by_ref(&args.id);
+        }
+    }
+    let task = task.ok_or_else(|| anyhow!("Task not found: {}", args.id))?;
+
+    if task.agent_sessions.is_empty() {
+        return Err(anyhow!(
+            "No agent session linked to [{}] {}. Attach one first with `yatd attach {} --agent <codex|antigravity-cli|grok|claude> --session <id> --wait --json`.",
+            task.display_id(),
+            task.title,
+            task.display_id(),
+        ));
+    }
+
+    let filtered = filter_resume_sessions(
+        &task.agent_sessions,
+        args.agent.as_deref(),
+        args.session.as_deref(),
+    );
+    if filtered.is_empty() {
+        let available = task
+            .agent_sessions
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format_session_choice(i, s, current_machine.as_deref(), false))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(anyhow!(
+            "No linked session on [{}] {} matched your filter.\nAvailable sessions:\n{available}",
+            task.display_id(),
+            task.title
+        ));
+    }
+
+    let chosen: &AgentSession = if let Some(idx) = args.index {
+        if idx == 0 || idx > filtered.len() {
+            return Err(anyhow!(
+                "--index {idx} is out of range (1..={} matching session(s) on [{}])",
+                filtered.len(),
+                task.display_id()
+            ));
+        }
+        filtered[idx - 1]
+    } else if filtered.len() == 1 {
+        filtered[0]
+    } else {
+        let default_idx = default_session_index(&filtered, current_machine.as_deref());
+        let same_machine_indices: Vec<usize> = current_machine
+            .as_deref()
+            .map(|cm| {
+                filtered
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.machine.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(cm)))
+                    .map(|(i, _)| i)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if std::io::stdin().is_terminal() && !args.print {
+            eprintln!("Multiple agent sessions linked to [{}] {}:", task.display_id(), task.title);
+            for (i, s) in filtered.iter().enumerate() {
+                eprintln!(
+                    "{}",
+                    format_session_choice(i, s, current_machine.as_deref(), i == default_idx)
+                );
+            }
+            eprint!("Select session [1-{}] (default {}): ", filtered.len(), default_idx + 1);
+            let _ = std::io::stderr().flush();
+            let mut input = String::new();
+            std::io::stdin().read_line(&mut input)?;
+            let trimmed = input.trim();
+            if trimmed.is_empty() {
+                filtered[default_idx]
+            } else {
+                let parsed: usize = trimmed.parse().map_err(|_| {
+                    anyhow!("Invalid selection `{trimmed}` (expected number 1..={})", filtered.len())
+                })?;
+                if parsed == 0 || parsed > filtered.len() {
+                    return Err(anyhow!(
+                        "Selection {parsed} is out of range (1..={})",
+                        filtered.len()
+                    ));
+                }
+                filtered[parsed - 1]
+            }
+        } else if same_machine_indices.len() == 1 {
+            filtered[same_machine_indices[0]]
+        } else {
+            let listing = filtered
+                .iter()
+                .enumerate()
+                .map(|(i, s)| format_session_choice(i, s, current_machine.as_deref(), i == default_idx))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(anyhow!(
+                "Multiple agent sessions linked to [{}] {}. Pass --index <1-{}>, --agent <name>, or --session <id>:\n{listing}",
+                task.display_id(),
+                task.title,
+                filtered.len(),
+            ));
+        }
+    };
+
+    let cmd_spec = build_resume_command(chosen, &args.extra_args)?;
+
+    if let (Some(sess_machine), Some(cur_machine)) = (chosen.machine.as_deref(), current_machine.as_deref()) {
+        if !sess_machine.eq_ignore_ascii_case(cur_machine) {
+            eprintln!(
+                "Note: session `{}` was recorded on `{}` (current machine: `{}`).",
+                chosen.session_id, sess_machine, cur_machine
+            );
+        }
+    }
+
+    if args.print {
+        println!("{}", cmd_spec.display_line());
+        return Ok(());
+    }
+
+    let exe = resolve_agent_executable(&cmd_spec.program);
+    eprintln!(
+        "Resuming [{}] {} ({} · {}): {}",
+        task.display_id(),
+        task.title,
+        chosen.agent,
+        chosen.session_id,
+        cmd_spec.display_line()
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = ProcessCommand::new(&exe).args(&cmd_spec.args).exec();
+        Err(anyhow!(
+            "Failed to launch `{}` ({}): {err}",
+            exe.display(),
+            cmd_spec.program
+        ))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let status = ProcessCommand::new(&exe)
+            .args(&cmd_spec.args)
+            .status()
+            .map_err(|err| anyhow!("Failed to launch `{}` ({}): {err}", exe.display(), cmd_spec.program))?;
+        if !status.success() {
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        Ok(())
+    }
 }

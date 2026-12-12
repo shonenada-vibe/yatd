@@ -98,6 +98,11 @@ export function TaskRow({
 
       <div className="task-body">
         <div className="task-title-line">
+          {showProjectBadge && project && (
+            <span className="task-project-tag" title={`Project: ${project.name}`}>
+              {project.name}
+            </span>
+          )}
           <span className="task-title">{task.title}</span>
         </div>
 
@@ -114,8 +119,6 @@ export function TaskRow({
           >
             {task.status}
           </button>
-
-          {showProjectBadge && project && <span className="chip">{project.name}</span>}
 
           {parentTask && (
             <span className="chip" title={parentTask.title}>

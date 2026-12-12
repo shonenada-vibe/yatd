@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Bot, Check, CheckCircle2, Circle, Copy, ExternalLink, Trash2, X } from "lucide-react";
+
+import { MarkdownView } from "./MarkdownView";
 
 import {
   collectDescendantIds,
@@ -37,6 +39,17 @@ interface TaskInspectorProps {
 }
 
 const STATUSES: TaskStatus[] = ["Open", "Ready", "Started", "Blocked", "Review", "Done"];
+const INSPECTOR_WIDTH_KEY = "yatd.inspectorWidth";
+const DEFAULT_INSPECTOR_WIDTH = 560;
+const MIN_INSPECTOR_WIDTH = 420;
+const MAX_INSPECTOR_WIDTH = 960;
+
+function clampInspectorWidth(width: number): number {
+  const viewportCap =
+    typeof window !== "undefined" ? Math.floor(window.innerWidth * 0.92) : MAX_INSPECTOR_WIDTH;
+  const maxWidth = Math.max(MIN_INSPECTOR_WIDTH, Math.min(MAX_INSPECTOR_WIDTH, viewportCap));
+  return Math.max(MIN_INSPECTOR_WIDTH, Math.min(maxWidth, Math.round(width)));
+}
 
 export function TaskInspector({
   task,
@@ -60,6 +73,9 @@ export function TaskInspector({
   const [plannedTime, setPlannedTime] = useState<string>(formatTimeInputValue(task.plannedStart));
   const [parentId, setParentId] = useState<string>(task.parentId ?? "");
   const [notes, setNotes] = useState<string>(task.notes ?? "");
+  const [notesMode, setNotesMode] = useState<"preview" | "edit">(() =>
+    task.notes?.trim() ? "preview" : "edit",
+  );
   const [newSubtaskTitle, setNewSubtaskTitle] = useState("");
   const [newSubtaskReview, setNewSubtaskReview] = useState(false);
   const [addingSubtask, setAddingSubtask] = useState(false);
@@ -70,6 +86,58 @@ export function TaskInspector({
   const [attachingAgent, setAttachingAgent] = useState(false);
   const [copiedSessionKey, setCopiedSessionKey] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [drawerWidth, setDrawerWidth] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem(INSPECTOR_WIDTH_KEY));
+      if (Number.isFinite(saved) && saved >= MIN_INSPECTOR_WIDTH) {
+        return clampInspectorWidth(saved);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return clampInspectorWidth(DEFAULT_INSPECTOR_WIDTH);
+  });
+  const [isResizing, setIsResizing] = useState(false);
+  const notesRef = useRef<HTMLTextAreaElement | null>(null);
+  const backdropMouseDownRef = useRef(false);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(INSPECTOR_WIDTH_KEY, String(drawerWidth));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [drawerWidth]);
+
+  useLayoutEffect(() => {
+    if (notesMode !== "edit") return;
+    const el = notesRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.max(el.scrollHeight + 2, 140)}px`;
+  }, [notes, drawerWidth, task.id, notesMode]);
+
+  const handleResizeStart = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startWidth = drawerWidth;
+    setIsResizing(true);
+
+    const onMouseMove = (moveEvent: MouseEvent) => {
+      const delta = startX - moveEvent.clientX;
+      setDrawerWidth(clampInspectorWidth(startWidth + delta));
+    };
+
+    const onMouseUp = () => {
+      setIsResizing(false);
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+  };
 
   useEffect(() => {
     setTitle(task.title);
@@ -88,6 +156,10 @@ export function TaskInspector({
     setNewMachine(defaultMachine ?? "");
     setCopiedSessionKey(null);
   }, [task, defaultMachine]);
+
+  useEffect(() => {
+    setNotesMode(task.notes?.trim() ? "preview" : "edit");
+  }, [task.id]);
 
   const parentCandidates = useMemo(() => {
     const blocked = collectDescendantIds(task.id, allTasks);
@@ -213,116 +285,196 @@ export function TaskInspector({
   };
 
   return (
-    <div className="inspector-backdrop" onClick={onClose}>
-      <div className="inspector-drawer" onClick={(e) => e.stopPropagation()}>
-        <div className="column-head">
-          <h2>Edit · {displayTaskId(task)}</h2>
-          <div style={{ display: "flex", gap: 4 }}>
-            {task.url && (
-              <button
-                type="button"
-                className="icon-btn"
-                title="Open in Notion"
-                onClick={() => {
-                  if (task.url) void window.yatd.openExternal(task.url);
+    <div
+      className="inspector-backdrop"
+      onMouseDown={(e) => {
+        backdropMouseDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropMouseDownRef.current && e.target === e.currentTarget) {
+          onClose();
+        }
+        backdropMouseDownRef.current = false;
+      }}
+    >
+      <div
+        className="inspector-drawer"
+        style={{ width: drawerWidth }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div
+          className={`inspector-resize-handle ${isResizing ? "dragging" : ""}`}
+          title="Drag to resize sidebar (double-click to reset)"
+          onMouseDown={handleResizeStart}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            setDrawerWidth(clampInspectorWidth(DEFAULT_INSPECTOR_WIDTH));
+          }}
+        />
+
+        <div className="inspector-header">
+          <div className="column-head">
+            <h2>Edit · {displayTaskId(task)}</h2>
+            <div style={{ display: "flex", gap: 4 }}>
+              {task.url && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="Open in Notion"
+                  onClick={() => {
+                    if (task.url) void window.yatd.openExternal(task.url);
+                  }}
+                >
+                  <ExternalLink size={15} />
+                </button>
+              )}
+              <button type="button" className="icon-btn" onClick={onClose}>
+                <X size={16} />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="inspector-body">
+          <div className="field-group">
+            <label className="field-label">Title</label>
+            <input className="input" value={title} onChange={(e) => setTitle(e.target.value)} />
+          </div>
+
+          <div className="field-row">
+            <div className="field-group">
+              <label className="field-label">Horizon</label>
+              <select
+                className="input"
+                value={horizon}
+                onChange={(e) => setHorizon(e.target.value as Horizon)}
+              >
+                <option value="Daily">Daily (1-day)</option>
+                <option value="Long-term">Long-term</option>
+              </select>
+            </div>
+
+            <div className="field-group">
+              <label className="field-label">Status</label>
+              <select
+                className="input"
+                value={status}
+                onChange={(e) => setStatus(e.target.value as TaskStatus)}
+              >
+                {STATUSES.map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="field-row">
+            <div className="field-group">
+              <label className="field-label">Priority</label>
+              <select
+                className="input"
+                value={priority}
+                onChange={(e) => setPriority(e.target.value)}
+              >
+                <option value="">None</option>
+                <option value="High">High</option>
+                <option value="Medium">Medium</option>
+                <option value="Low">Low</option>
+              </select>
+            </div>
+
+            <div className="field-group">
+              <label className="field-label">Due Date</label>
+              <input
+                type="date"
+                className="input"
+                value={dueDate}
+                onChange={(e) => setDueDate(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="field-row">
+            <div className="field-group">
+              <label className="field-label">Plan Start Time</label>
+              <input
+                type="time"
+                className="input"
+                value={plannedTime}
+                onChange={(e) => setPlannedTime(e.target.value)}
+              />
+            </div>
+
+            <div className="field-group">
+              <label className="field-label">Parent Task</label>
+              <select
+                className="input"
+                value={parentId}
+                onChange={(e) => setParentId(e.target.value)}
+              >
+                <option value="">None</option>
+                {parentCandidates.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {displayTaskId(c)} · {c.title}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="field-group">
+            <div className="inspector-notes-head">
+              <label className="field-label">Notes / Block Reason</label>
+              <div className="notes-mode-tabs">
+                <button
+                  type="button"
+                  className={`pill-tab ${notesMode === "preview" ? "active" : ""}`}
+                  onClick={() => setNotesMode("preview")}
+                >
+                  Preview
+                </button>
+                <button
+                  type="button"
+                  className={`pill-tab ${notesMode === "edit" ? "active" : ""}`}
+                  onClick={() => setNotesMode("edit")}
+                >
+                  Edit
+                </button>
+              </div>
+            </div>
+            {notesMode === "preview" ? (
+              <div
+                className="inspector-notes-preview"
+                title="Double-click to edit notes"
+                onDoubleClick={(e) => {
+                  if ((e.target as HTMLElement).closest("a")) return;
+                  setNotesMode("edit");
                 }}
               >
-                <ExternalLink size={15} />
-              </button>
+                {notes.trim() ? (
+                  <MarkdownView
+                    content={notes}
+                    onOpenLink={(url) => void window.yatd.openExternal(url)}
+                  />
+                ) : (
+                  <span className="inspector-notes-empty">
+                    No notes yet — click Edit to add Markdown notes…
+                  </span>
+                )}
+              </div>
+            ) : (
+              <textarea
+                ref={notesRef}
+                className="input inspector-notes-textarea"
+                rows={5}
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="Context, links, or Markdown notes…"
+              />
             )}
-            <button type="button" className="icon-btn" onClick={onClose}>
-              <X size={16} />
-            </button>
           </div>
-        </div>
-
-        <div className="field-group">
-          <label className="field-label">Title</label>
-          <input className="input" value={title} onChange={(e) => setTitle(e.target.value)} />
-        </div>
-
-        <div className="field-row">
-          <div className="field-group">
-            <label className="field-label">Horizon</label>
-            <select
-              className="input"
-              value={horizon}
-              onChange={(e) => setHorizon(e.target.value as Horizon)}
-            >
-              <option value="Daily">Daily (1-day)</option>
-              <option value="Long-term">Long-term</option>
-            </select>
-          </div>
-
-          <div className="field-group">
-            <label className="field-label">Status</label>
-            <select
-              className="input"
-              value={status}
-              onChange={(e) => setStatus(e.target.value as TaskStatus)}
-            >
-              {STATUSES.map((s) => (
-                <option key={s} value={s}>
-                  {s}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-
-        <div className="field-row">
-          <div className="field-group">
-            <label className="field-label">Priority</label>
-            <select
-              className="input"
-              value={priority}
-              onChange={(e) => setPriority(e.target.value)}
-            >
-              <option value="">None</option>
-              <option value="High">High</option>
-              <option value="Medium">Medium</option>
-              <option value="Low">Low</option>
-            </select>
-          </div>
-
-          <div className="field-group">
-            <label className="field-label">Due Date</label>
-            <input
-              type="date"
-              className="input"
-              value={dueDate}
-              onChange={(e) => setDueDate(e.target.value)}
-            />
-          </div>
-        </div>
-
-        <div className="field-row">
-          <div className="field-group">
-            <label className="field-label">Plan Start Time</label>
-            <input
-              type="time"
-              className="input"
-              value={plannedTime}
-              onChange={(e) => setPlannedTime(e.target.value)}
-            />
-          </div>
-
-          <div className="field-group">
-            <label className="field-label">Parent Task</label>
-            <select
-              className="input"
-              value={parentId}
-              onChange={(e) => setParentId(e.target.value)}
-            >
-              <option value="">None</option>
-              {parentCandidates.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {displayTaskId(c)} · {c.title}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
 
         <div className="field-group">
           <label className="field-label">Subtasks ({subtasks.length})</label>
@@ -476,18 +628,9 @@ export function TaskInspector({
           </form>
         </div>
 
-        <div className="field-group">
-          <label className="field-label">Notes / Block Reason</label>
-          <textarea
-            className="input"
-            rows={4}
-            value={notes}
-            onChange={(e) => setNotes(e.target.value)}
-            placeholder="Context, links, or what's blocking this task…"
-          />
         </div>
 
-        <div style={{ display: "flex", justifyContent: "space-between", marginTop: "auto" }}>
+        <div className="inspector-footer">
           <button
             type="button"
             className="btn btn-danger"

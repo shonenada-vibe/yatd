@@ -301,6 +301,68 @@ export function formatShortTime(iso: string): string {
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
+function isSameLocalDay(a: Date, b: Date): boolean {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+export function formatRelativeDateTime(iso: string, now = new Date()): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+
+  const utcDay = (date: Date) => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+  const diffDays = Math.round((utcDay(d) - utcDay(now)) / 86_400_000);
+  const time = formatShortTime(iso);
+
+  if (diffDays === 0) return `Today ${time}`;
+  if (diffDays === -1) return `Yesterday ${time}`;
+  if (diffDays === 1) return `Tomorrow ${time}`;
+
+  if (d.getFullYear() === now.getFullYear()) {
+    const datePart = d.toLocaleDateString([], { month: "short", day: "numeric" });
+    return `${datePart} ${time}`;
+  }
+
+  const datePart = d.toLocaleDateString([], { year: "numeric", month: "short", day: "numeric" });
+  return `${datePart} ${time}`;
+}
+
+export function formatRelativeTimeRange(
+  startIso: string,
+  endIso?: string | null,
+  now = new Date(),
+): string {
+  const startText = formatRelativeDateTime(startIso, now);
+  if (!endIso) return startText;
+
+  const startDate = new Date(startIso);
+  const endDate = new Date(endIso);
+  if (
+    !Number.isNaN(startDate.getTime()) &&
+    !Number.isNaN(endDate.getTime()) &&
+    isSameLocalDay(startDate, endDate)
+  ) {
+    return `${startText}–${formatShortTime(endIso)}`;
+  }
+
+  return `${startText}–${formatRelativeDateTime(endIso, now)}`;
+}
+
+export function formatFullDateTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString([], {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 export function formatDateInputValue(task: TodoTask): string {
   if (!task.date) return "";
   const d = parseTaskDateStart(task.date.start, task.date.hasTime);

@@ -10,6 +10,9 @@ import {
   buildChildMap,
   collectDescendantIds,
   computeChildProgress,
+  formatRelativeDateTime,
+  formatRelativeTimeRange,
+  formatShortTime,
   getOverdueDailyTasks,
   getRootTasksForList,
   rankDailyTasks,
@@ -171,5 +174,48 @@ describe("resolveAssetPath", () => {
       const header = fs.readFileSync(resolved!).subarray(0, 4);
       expect(Array.from(header)).toEqual([0x89, 0x50, 0x4e, 0x47]);
     }
+  });
+});
+
+describe("date and time formatting", () => {
+  const now = new Date(2026, 11, 12, 17, 0);
+
+  it("formats Today, Yesterday, Tomorrow, same-year dates, and other years", () => {
+    const todayIso = new Date(2026, 11, 12, 9, 30).toISOString();
+    const yesterdayIso = new Date(2026, 11, 11, 20, 26).toISOString();
+    const tomorrowIso = new Date(2026, 11, 13, 14, 15).toISOString();
+    const earlierSameYearIso = new Date(2026, 11, 5, 11, 43).toISOString();
+    const prevYearIso = new Date(2025, 10, 20, 8, 5).toISOString();
+
+    expect(formatRelativeDateTime(todayIso, now)).toBe(`Today ${formatShortTime(todayIso)}`);
+    expect(formatRelativeDateTime(yesterdayIso, now)).toBe(
+      `Yesterday ${formatShortTime(yesterdayIso)}`,
+    );
+    expect(formatRelativeDateTime(tomorrowIso, now)).toBe(
+      `Tomorrow ${formatShortTime(tomorrowIso)}`,
+    );
+
+    const earlierText = formatRelativeDateTime(earlierSameYearIso, now);
+    expect(earlierText).not.toContain("Today");
+    expect(earlierText).not.toContain("Yesterday");
+    expect(earlierText).toContain(formatShortTime(earlierSameYearIso));
+    expect(earlierText).not.toContain("2026");
+
+    const prevYearText = formatRelativeDateTime(prevYearIso, now);
+    expect(prevYearText).toContain("2025");
+    expect(prevYearText).toContain(formatShortTime(prevYearIso));
+  });
+
+  it("formats same-day and cross-day time ranges", () => {
+    const todayStart = new Date(2026, 11, 12, 9, 0).toISOString();
+    const todayEnd = new Date(2026, 11, 12, 10, 30).toISOString();
+    const tomorrowEnd = new Date(2026, 11, 13, 10, 30).toISOString();
+
+    expect(formatRelativeTimeRange(todayStart, todayEnd, now)).toBe(
+      `Today ${formatShortTime(todayStart)}–${formatShortTime(todayEnd)}`,
+    );
+    expect(formatRelativeTimeRange(todayStart, tomorrowEnd, now)).toBe(
+      `Today ${formatShortTime(todayStart)}–Tomorrow ${formatShortTime(tomorrowEnd)}`,
+    );
   });
 });

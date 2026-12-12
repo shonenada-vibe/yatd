@@ -13,7 +13,9 @@ import {
   Bucket,
   ChildProgress,
   displayTaskId,
-  formatShortTime,
+  formatFullDateTime,
+  formatRelativeDateTime,
+  formatRelativeTimeRange,
   statusCycleNext,
   summarizeAgentSessions,
   taskBucket,
@@ -59,7 +61,8 @@ export function TaskRow({
   onStatusChange,
   onAddSubtask,
 }: TaskRowProps) {
-  const bucket = taskBucket(task, new Date(), dayStartHour);
+  const now = new Date();
+  const bucket = taskBucket(task, now, dayStartHour);
   const canStart = !task.done && task.repeat == null && !task.startedAt;
   const agentSummary = summarizeAgentSessions(task.agentSessions);
   const priClass =
@@ -132,17 +135,28 @@ export function TaskRow({
           {bucket === Bucket.Overdue && <span className="chip overdue">Overdue</span>}
 
           {task.date?.hasTime && (
-            <span>
-              @{formatShortTime(task.date.start)}
-              {task.date.end ? `–${formatShortTime(task.date.end)}` : ""}
+            <span
+              title={
+                task.date.end
+                  ? `${formatFullDateTime(task.date.start)} – ${formatFullDateTime(task.date.end)}`
+                  : formatFullDateTime(task.date.start)
+              }
+            >
+              @{formatRelativeTimeRange(task.date.start, task.date.end, now)}
             </span>
           )}
 
           {task.plannedStart && !task.date?.hasTime && (
-            <span>Plan {formatShortTime(task.plannedStart)}</span>
+            <span title={`Planned: ${formatFullDateTime(task.plannedStart)}`}>
+              Plan {formatRelativeDateTime(task.plannedStart, now)}
+            </span>
           )}
 
-          {task.startedAt && !task.done && <span>▶ {formatShortTime(task.startedAt)}</span>}
+          {task.startedAt && !task.done && (
+            <span title={`Started: ${formatFullDateTime(task.startedAt)}`}>
+              ▶ {formatRelativeDateTime(task.startedAt, now)}
+            </span>
+          )}
 
           {task.repeat && <span>↻ {task.repeat}</span>}
 

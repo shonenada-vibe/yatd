@@ -77,6 +77,10 @@ pub enum RpcRequest {
     TrashTask {
         task_id: String,
     },
+    MoveTask {
+        task_id: String,
+        target_project_id: String,
+    },
     AuthStatus,
     SetToken {
         token: String,
@@ -1063,6 +1067,47 @@ async fn dispatch_request(
             RpcMessage::Ok {
                 snapshot: Some(guard.store.snapshot.clone()),
                 task: removed,
+                message: None,
+            }
+        }
+        RpcRequest::MoveTask {
+            task_id,
+            target_project_id,
+        } => {
+            let moved = {
+                let mut guard = state.lock().await;
+                if !guard
+                    .store
+                    .snapshot
+                    .settings
+                    .projects
+                    .iter()
+                    .any(|p| p.data_source_id == target_project_id)
+                {
+                    return RpcMessage::Err {
+                        error: format!("Target project not found: {target_project_id}"),
+                    };
+                }
+                let resolved_id = guard.resolve_id(&task_id);
+                let Some(task) = guard.store.find_task_by_ref(&resolved_id) else {
+                    return RpcMessage::Err {
+                        error: format!("Task not found: {task_id}"),
+                    };
+                };
+                let inflight = guard.in_flight_creates.clone();
+                let moved = guard.store.enqueue_move_task_with_inflight(
+                    &task.id,
+                    &target_project_id,
+                    &inflight,
+                );
+                let _ = tx.send(guard.store.snapshot.clone());
+                moved
+            };
+            trigger_background_flush(state, sync_lock, tx, cfg_dir);
+            let guard = state.lock().await;
+            RpcMessage::Ok {
+                snapshot: Some(guard.store.snapshot.clone()),
+                task: moved,
                 message: None,
             }
         }

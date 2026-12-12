@@ -1095,8 +1095,16 @@ body.mode-board {
 }
 
 .subtask-toggle-btn {
-  padding: 2px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
   margin-top: 1px;
+  flex-shrink: 0;
+}
+
+.subtask-toggle-spacer {
+  width: 20px;
+  height: 20px;
   flex-shrink: 0;
 }
 
@@ -1249,6 +1257,144 @@ body.mode-board {
   text-transform: none;
   letter-spacing: normal;
   opacity: 0.75;
+}
+
+.context-menu,
+.context-submenu {
+  position: fixed;
+  z-index: 80;
+  min-width: 196px;
+  max-width: 260px;
+  padding: 5px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.context-submenu-wrap {
+  position: relative;
+}
+
+.context-submenu {
+  position: absolute;
+  top: -5px;
+  left: calc(100% + 4px);
+  min-width: 215px;
+}
+
+.context-submenu.flip-left {
+  left: auto;
+  right: calc(100% + 4px);
+}
+
+.context-submenu-scroll {
+  max-height: 240px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.context-menu-item {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  transition: background-color 0.1s ease;
+}
+
+.context-menu-item:hover,
+.context-menu-item.active {
+  background: var(--bg-hover);
+}
+
+.context-menu-item.disabled {
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.context-menu-item.disabled:hover {
+  background: transparent;
+}
+
+.context-menu-item.danger {
+  color: var(--danger);
+}
+
+.context-menu-item.danger:hover {
+  background: var(--danger-soft);
+}
+
+.context-menu-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.context-item-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.context-check-slot {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.context-menu-chevron {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.context-menu-sep {
+  height: 1px;
+  margin: 4px 4px;
+  background: var(--border);
+}
+
+.context-menu-hint {
+  padding: 4px 9px 2px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.context-new-project-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px;
+}
+
+.context-new-project-form .input {
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.context-new-project-form .btn {
+  width: 100%;
+  padding: 5px 8px;
+  font-size: 12px;
 }
 
 ::-webkit-scrollbar {

@@ -705,4 +705,143 @@ exit 1
         let decoded: LocalConfig = toml::from_str(&raw).unwrap();
         assert_eq!(decoded.agent_sync_scope, AgentSyncScope::BoundProject);
     }
+
+    #[tokio::test]
+    async fn move_task_with_subtasks_creates_in_target_remaps_parent_and_trashes_source() {
+        struct MoveMockTransport {
+            created: Mutex<Vec<(String, Value)>>,
+            trashed: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl NotionTransport for MoveMockTransport {
+            async fn api(
+                &self,
+                path: &str,
+                method: &str,
+                body: Option<Value>,
+            ) -> Result<Vec<u8>, NotionError> {
+                if method == "GET" && path.starts_with("/v1/data_sources/") {
+                    return Ok(serde_json::to_vec(&json!({
+                        "object": "data_source",
+                        "id": "ds-target",
+                        "properties": {
+                            "Name": { "type": "title" },
+                            "Done": { "type": "checkbox" },
+                            "Date": { "type": "date" },
+                            "Priority": { "type": "select" },
+                            "Repeat": { "type": "select" },
+                            "Order": { "type": "number" },
+                            "Started": { "type": "date" },
+                            "Finished": { "type": "date" },
+                            "Plan Start": { "type": "date" },
+                            "Status": { "type": "select" },
+                            "Parent ID": { "type": "rich_text" },
+                            "Notes": { "type": "rich_text" },
+                            "YATD Creation ID": { "type": "rich_text" },
+                            "Agent Sessions": { "type": "rich_text" },
+                            "Agents": { "type": "multi_select" },
+                            "Machines": { "type": "multi_select" }
+                        }
+                    }))
+                    .unwrap());
+                }
+                if method == "POST" && path.ends_with("/query") {
+                    return Ok(serde_json::to_vec(&json!({
+                        "object": "list",
+                        "results": [],
+                        "has_more": false
+                    }))
+                    .unwrap());
+                }
+                if method == "POST" && path == "/v1/pages" {
+                    let payload = body.unwrap();
+                    let mut created = self.created.lock().unwrap();
+                    let id = format!("page-moved-{}", created.len() + 1);
+                    let props = payload["properties"].clone();
+                    created.push((id.clone(), payload));
+                    return Ok(serde_json::to_vec(&json!({
+                        "object": "page",
+                        "id": id,
+                        "created_time": "2026-12-12T08:00:00.000Z",
+                        "last_edited_time": "2026-12-12T08:00:00.000Z",
+                        "in_trash": false,
+                        "properties": props
+                    }))
+                    .unwrap());
+                }
+                if method == "PATCH" && path.starts_with("/v1/pages/") {
+                    if body.as_ref().and_then(|b| b.get("in_trash")).and_then(|v| v.as_bool()) == Some(true) {
+                        let page_id = path.trim_start_matches("/v1/pages/").to_string();
+                        self.trashed.lock().unwrap().push(page_id);
+                    }
+                    return Ok(b"{}".to_vec());
+                }
+                Ok(b"{}".to_vec())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("yatd-move-{}", Uuid::new_v4()));
+        let mut store = LocalStore::load(&dir).unwrap();
+        let mut parent = TodoTask::new_draft("Parent task");
+        parent.id = "src-parent".into();
+        parent.project_id = Some("ds-source".into());
+        parent.status = TaskStatus::Review;
+        parent.notes = Some("Keep these notes".into());
+        parent.agent_sessions = vec![AgentSession {
+            agent: "codex".into(),
+            session_id: "sess-1".into(),
+            machine: Some("mac-mini".into()),
+            model: None,
+        }];
+
+        let mut open_child = TodoTask::new_draft("Open child");
+        open_child.id = "src-child-open".into();
+        open_child.project_id = Some("ds-source".into());
+        open_child.parent_id = Some("src-parent".into());
+
+        let mut done_child = TodoTask::new_draft("Done child");
+        done_child.id = "src-child-done".into();
+        done_child.project_id = Some("ds-source".into());
+        done_child.parent_id = Some("src-parent".into());
+        done_child.done = true;
+        done_child.status = TaskStatus::Done;
+
+        store.snapshot.open = vec![parent, open_child];
+        store.snapshot.done_today = vec![done_child];
+
+        let moved_root = store.enqueue_move_task("src-parent", "ds-target").unwrap();
+        assert_eq!(moved_root.project_id.as_deref(), Some("ds-target"));
+        assert!(moved_root.parent_id.is_none());
+        assert_eq!(store.queue.len(), 6); // 3 creates + 3 trashes
+
+        let transport = Arc::new(MoveMockTransport {
+            created: Mutex::new(Vec::new()),
+            trashed: Mutex::new(Vec::new()),
+        });
+        SyncEngine::new(transport.clone()).flush_queue(&mut store).await.unwrap();
+
+        assert!(store.queue.is_empty());
+        assert_eq!(store.snapshot.open.len(), 2);
+        assert_eq!(store.snapshot.done_today.len(), 1);
+
+        let moved_parent = store.snapshot.open.iter().find(|t| t.title == "Parent task").unwrap();
+        assert_eq!(moved_parent.id, "page-moved-1");
+        assert_eq!(moved_parent.project_id.as_deref(), Some("ds-target"));
+        assert_eq!(moved_parent.status, TaskStatus::Review);
+        assert_eq!(moved_parent.notes.as_deref(), Some("Keep these notes"));
+        assert_eq!(moved_parent.agent_sessions.len(), 1);
+
+        let moved_open_child = store.snapshot.open.iter().find(|t| t.title == "Open child").unwrap();
+        assert_eq!(moved_open_child.parent_id.as_deref(), Some("page-moved-1"));
+
+        let moved_done_child = &store.snapshot.done_today[0];
+        assert_eq!(moved_done_child.parent_id.as_deref(), Some("page-moved-1"));
+        assert!(moved_done_child.done);
+
+        let trashed = transport.trashed.lock().unwrap().clone();
+        assert_eq!(trashed, vec!["src-parent", "src-child-open", "src-child-done"]);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -21,6 +21,7 @@ import {
 import { useYatdStore } from "../hooks/useYatdStore";
 import {
   buildChildMap,
+  collectDescendantIds,
   collectDistinctAgents,
   computeChildProgress,
   filterAndSortTasks,
@@ -35,6 +36,7 @@ import {
 } from "../lib/tasks";
 import type { Project, TaskStatus, TodoTask } from "../types";
 import { SettingsModal } from "./SettingsModal";
+import { TaskContextMenu } from "./TaskContextMenu";
 import { TaskInspector } from "./TaskInspector";
 import { TaskRow } from "./TaskRow";
 
@@ -126,6 +128,11 @@ export function BoardApp() {
   const [subtaskForReview, setSubtaskForReview] = useState(false);
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    taskId: string;
+    x: number;
+    y: number;
+  } | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [addingProject, setAddingProject] = useState(false);
   const [newProjectName, setNewProjectName] = useState("");
@@ -400,6 +407,27 @@ export function BoardApp() {
     }
   };
 
+  const handleMoveToProject = async (task: TodoTask, targetProjectId: string) => {
+    const res = await store.moveTask(task.id, targetProjectId);
+    if (res?.task && selectedTaskId === task.id) {
+      setSelectedTaskId(res.task.id);
+    }
+  };
+
+  const handleCreateAndMoveToProject = async (task: TodoTask, projectName: string) => {
+    const prevIds = new Set(projects.map((p) => p.dataSourceID));
+    const snap = await store.createProject(projectName);
+    const nextProjects = snap?.settings.projects ?? [];
+    const created =
+      nextProjects.find((p) => !prevIds.has(p.dataSourceID)) ??
+      nextProjects.find(
+        (p) => p.name.trim().toLowerCase() === projectName.trim().toLowerCase(),
+      );
+    if (created) {
+      await handleMoveToProject(task, created.dataSourceID);
+    }
+  };
+
   const renderTaskNode = (
     task: TodoTask,
     showProjectBadge: boolean,
@@ -433,6 +461,7 @@ export function BoardApp() {
           selected={task.id === selectedTaskId}
           dayStartHour={dayStartHour}
           onSelect={() => setSelectedTaskId(task.id)}
+          onContextMenu={(e) => setContextMenu({ taskId: task.id, x: e.clientX, y: e.clientY })}
           onToggleDone={() =>
             task.done ? void store.reopenTask(task.id) : void store.completeTask(task.id)
           }
@@ -640,6 +669,8 @@ export function BoardApp() {
       )}
     </div>
   );
+
+  const menuTask = contextMenu ? taskMap.get(contextMenu.taskId) ?? null : null;
 
   const sidebarShortcut = store.platform === "darwin" ? "⌘\\" : "Ctrl+\\";
 
@@ -1051,6 +1082,30 @@ export function BoardApp() {
         />
       )}
 
+      {menuTask && contextMenu && (
+        <TaskContextMenu
+          task={menuTask}
+          projects={projects}
+          subtaskCount={collectDescendantIds(menuTask.id, allTasks).size}
+          x={contextMenu.x}
+          y={contextMenu.y}
+          onClose={() => setContextMenu(null)}
+          onMoveToProject={handleMoveToProject}
+          onCreateAndMoveToProject={handleCreateAndMoveToProject}
+          onStatusChange={handleStatusChange}
+          onToggleDone={(t) =>
+            t.done ? void store.reopenTask(t.id) : void store.completeTask(t.id)
+          }
+          onStart={(t) => void store.startTask(t.id)}
+          onInspect={(t) => setSelectedTaskId(t.id)}
+          onAddSubtask={(t) => openSubtaskForm(t.id)}
+          onDelete={(t) => {
+            if (selectedTaskId === t.id) setSelectedTaskId(null);
+            void store.trashTask(t.id);
+          }}
+        />
+      )}
+
       {showSettings && (
         <SettingsModal
           authMode={store.authMode}
@@ -1061,7 +1116,9 @@ export function BoardApp() {
           onClose={() => setShowSettings(false)}
           onSaveToken={store.setToken}
           onInitLists={store.initLists}
-          onCreateProject={store.createProject}
+          onCreateProject={async (name, kind) => {
+            await store.createProject(name, kind);
+          }}
           onSetPollSeconds={store.setPollSeconds}
           onSetAgentSyncScope={store.setAgentSyncScope}
         />

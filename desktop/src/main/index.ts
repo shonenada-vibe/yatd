@@ -211,6 +211,20 @@ function registerIpcHandlers(): void {
     return resp.snapshot ?? latestSnapshot;
   });
 
+  ipcMain.handle(
+    "yatd:moveTask",
+    async (_event, taskId: string, targetProjectId: string) => {
+      await daemon.ensureRunning();
+      const resp = await daemon.request({
+        method: "move_task",
+        task_id: taskId,
+        target_project_id: targetProjectId,
+      });
+      if (resp.snapshot) broadcastSnapshot(resp.snapshot);
+      return { snapshot: resp.snapshot ?? latestSnapshot, task: resp.task ?? undefined };
+    },
+  );
+
   ipcMain.handle("yatd:authStatus", async () => {
     await daemon.ensureRunning();
     const resp = await daemon.request({ method: "auth_status" });

@@ -398,6 +398,107 @@ impl LocalStore {
         Some(removed)
     }
 
+    pub fn enqueue_move_task(&mut self, task_id: &str, target_project_id: &str) -> Option<TodoTask> {
+        self.enqueue_move_task_with_inflight(task_id, target_project_id, &HashSet::new())
+    }
+
+    /// Moves a task (and any descendants in `open`/`done_today`) to `target_project_id`:
+    /// creates new copies in the target project in parent-before-child BFS order so `FlushReport`
+    /// remaps parent IDs before children flush, then trashes the original tasks.
+    pub fn enqueue_move_task_with_inflight(
+        &mut self,
+        task_id: &str,
+        target_project_id: &str,
+        in_flight_creates: &HashSet<String>,
+    ) -> Option<TodoTask> {
+        let all_tasks: Vec<TodoTask> = self
+            .snapshot
+            .open
+            .iter()
+            .chain(self.snapshot.done_today.iter())
+            .cloned()
+            .collect();
+
+        let root = all_tasks.iter().find(|t| t.id == task_id)?.clone();
+        if root.project_id.as_deref() == Some(target_project_id) {
+            return Some(root);
+        }
+
+        let mut children_by_parent: HashMap<String, Vec<TodoTask>> = HashMap::new();
+        for t in &all_tasks {
+            if let Some(ref pid) = t.parent_id {
+                if pid != &t.id {
+                    children_by_parent.entry(pid.clone()).or_default().push(t.clone());
+                }
+            }
+        }
+
+        // BFS parent-before-child so parent Create mutations precede child Creates in FIFO queue.
+        let mut subtree: Vec<TodoTask> = Vec::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut queue: std::collections::VecDeque<TodoTask> = std::collections::VecDeque::new();
+        visited.insert(root.id.clone());
+        queue.push_back(root.clone());
+
+        while let Some(node) = queue.pop_front() {
+            let children = children_by_parent.get(&node.id).cloned().unwrap_or_default();
+            subtree.push(node);
+            for child in children {
+                if visited.insert(child.id.clone()) {
+                    queue.push_back(child);
+                }
+            }
+        }
+
+        let mut old_to_new: HashMap<String, String> = HashMap::new();
+        let mut moved_root: Option<TodoTask> = None;
+
+        for node in &subtree {
+            let new_local_id = format!("local-{}", Uuid::new_v4());
+            let new_parent_id = if node.id == root.id {
+                None
+            } else {
+                node.parent_id
+                    .as_ref()
+                    .and_then(|pid| old_to_new.get(pid).cloned())
+            };
+
+            let mut moved = node.clone();
+            moved.id = new_local_id.clone();
+            moved.project_id = Some(target_project_id.to_string());
+            moved.parent_id = new_parent_id;
+            moved.short_id = None;
+            moved.url = None;
+
+            old_to_new.insert(node.id.clone(), new_local_id.clone());
+
+            if moved.done {
+                self.snapshot.done_today.push(moved.clone());
+            } else {
+                self.snapshot.open.push(moved.clone());
+            }
+
+            if moved_root.is_none() {
+                moved_root = Some(moved.clone());
+            }
+
+            self.queue.push(QueuedMutation::Create {
+                op_id: Uuid::new_v4().to_string(),
+                local_id: new_local_id,
+                project_id: target_project_id.to_string(),
+                task: moved,
+            });
+        }
+
+        for node in &subtree {
+            self.enqueue_trash_with_inflight(&node.id, in_flight_creates);
+        }
+
+        self.snapshot.pending_count = self.queue.len();
+        let _ = self.save();
+        moved_root
+    }
+
     /// Reconciles live daemon state after a network flush/sync completes, dropping flushed
     /// operations, remapping `local-*` IDs on any operations queued concurrently, and
     /// re-applying those still-queued operations onto the snapshot.
@@ -427,7 +528,11 @@ impl LocalStore {
                     if !self.snapshot.open.iter().any(|t| t.id == task.id)
                         && !self.snapshot.done_today.iter().any(|t| t.id == task.id)
                     {
-                        self.snapshot.open.push(task);
+                        if task.done {
+                            self.snapshot.done_today.push(task);
+                        } else {
+                            self.snapshot.open.push(task);
+                        }
                     }
                 }
                 QueuedMutation::Update {

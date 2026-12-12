@@ -29,6 +29,8 @@ const api: YatdBridge = {
     ipcRenderer.invoke("yatd:detachAgent", taskId, filter),
   carryOver: (taskId: string) => ipcRenderer.invoke("yatd:carryOver", taskId),
   trashTask: (taskId: string) => ipcRenderer.invoke("yatd:trashTask", taskId),
+  moveTask: (taskId: string, targetProjectId: string) =>
+    ipcRenderer.invoke("yatd:moveTask", taskId, targetProjectId),
   authStatus: () => ipcRenderer.invoke("yatd:authStatus"),
   setToken: (token: string) => ipcRenderer.invoke("yatd:setToken", token),
   initLists: () => ipcRenderer.invoke("yatd:initLists"),

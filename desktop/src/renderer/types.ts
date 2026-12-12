@@ -137,6 +137,10 @@ export interface YatdBridge {
   ) => Promise<StoreSnapshot>;
   carryOver: (taskId: string) => Promise<StoreSnapshot>;
   trashTask: (taskId: string) => Promise<StoreSnapshot>;
+  moveTask: (
+    taskId: string,
+    targetProjectId: string,
+  ) => Promise<{ snapshot: StoreSnapshot; task?: TodoTask }>;
   authStatus: () => Promise<{ mode: AuthMode; snapshot: StoreSnapshot }>;
   setToken: (token: string) => Promise<StoreSnapshot>;
   initLists: () => Promise<StoreSnapshot>;

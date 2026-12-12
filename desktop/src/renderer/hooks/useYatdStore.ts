@@ -185,6 +185,15 @@ export function useYatdStore() {
     [runAction],
   );
 
+  const moveTask = useCallback(
+    async (taskId: string, targetProjectId: string) => {
+      const res = await runAction(() => window.yatd.moveTask(taskId, targetProjectId));
+      if (res?.snapshot) setSnapshot(res.snapshot);
+      return res;
+    },
+    [runAction],
+  );
+
   const setToken = useCallback(
     async (token: string) => {
       setIsSyncing(true);
@@ -217,6 +226,7 @@ export function useYatdStore() {
       try {
         const snap = await runAction(() => window.yatd.createProject(name, kind));
         if (snap) setSnapshot(snap);
+        return snap;
       } finally {
         setIsSyncing(false);
       }
@@ -266,6 +276,7 @@ export function useYatdStore() {
     detachAgent,
     carryOver,
     trashTask,
+    moveTask,
     setToken,
     initLists,
     createProject,

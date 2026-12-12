@@ -38,6 +38,7 @@ interface TaskRowProps {
   compact?: boolean;
   dayStartHour?: number;
   onSelect?: () => void;
+  onContextMenu?: (e: React.MouseEvent<HTMLDivElement>) => void;
   onToggleDone: () => void;
   onStart: () => void;
   onStatusChange: (status: TaskStatus) => void;
@@ -58,6 +59,7 @@ export function TaskRow({
   compact,
   dayStartHour = 4,
   onSelect,
+  onContextMenu,
   onToggleDone,
   onStart,
   onStatusChange,
@@ -76,20 +78,30 @@ export function TaskRow({
     <div
       className={`task-row ${isSubtask ? "subtask-row" : ""} ${task.done ? "done" : ""} ${selected ? "selected" : ""}`}
       onClick={onSelect}
+      onContextMenu={(e) => {
+        if (onContextMenu) {
+          e.preventDefault();
+          e.stopPropagation();
+          onContextMenu(e);
+        }
+      }}
     >
-      {hasChildren && onToggleExpand && (
-        <button
-          type="button"
-          className="icon-btn subtask-toggle-btn"
-          title={expanded ? "Collapse subtasks" : "Expand subtasks"}
-          onClick={(e) => {
-            e.stopPropagation();
-            onToggleExpand();
-          }}
-        >
-          {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-        </button>
-      )}
+      {onToggleExpand &&
+        (hasChildren ? (
+          <button
+            type="button"
+            className="icon-btn subtask-toggle-btn"
+            title={expanded ? "Collapse subtasks" : "Expand subtasks"}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleExpand();
+            }}
+          >
+            {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          </button>
+        ) : (
+          <span className="subtask-toggle-spacer" aria-hidden="true" />
+        ))}
 
       <button
         type="button"

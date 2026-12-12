@@ -1322,4 +1322,87 @@ mod tests {
         assert_eq!(default_session_index(&all_refs, Some("cloud-box")), 0);
         assert_eq!(default_session_index(&all_refs, Some("other")), 2);
     }
+
+    #[tokio::test]
+    async fn daemon_move_task_rpc_moves_task_and_child_to_target_project() {
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let base = std::env::temp_dir().join(format!("yt-move-rpc-{short_id}"));
+        let cfg_dir = base.join("cfg");
+        let dt_dir = base.join("dt");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        let mut store = yatd_core::LocalStore::load(&dt_dir).unwrap();
+        store.snapshot.settings.projects = vec![
+            yatd_core::Project::new("ds-1", "Alpha"),
+            yatd_core::Project::new("ds-2", "Beta"),
+        ];
+        store.save().unwrap();
+
+        let transport = std::sync::Arc::new(SlowMockTransport::new(5));
+        let hub = DaemonHub::new_with_transport(cfg_dir, dt_dir, transport).unwrap();
+
+        let (c1, s1) = tokio::io::duplex(8192);
+        let (r1, w1) = tokio::io::split(s1);
+        hub.spawn_client(r1, w1);
+        let (cr1, mut cw1) = tokio::io::split(c1);
+        let mut lines1 = BufReader::new(cr1).lines();
+
+        let mut parent = yatd_core::TodoTask::new_draft("Move parent");
+        parent.project_id = Some("ds-1".into());
+        let parent_id = match send_rpc(&mut cw1, &mut lines1, &RpcRequest::CreateTask { task: parent }).await {
+            RpcMessage::Ok { task: Some(t), .. } => t.id,
+            other => panic!("unexpected create parent: {other:?}"),
+        };
+
+        let _child = send_rpc(
+            &mut cw1,
+            &mut lines1,
+            &RpcRequest::SliceTask {
+                parent_id: parent_id.clone(),
+                title: "Move child".into(),
+                status: None,
+                notes: None,
+                session: None,
+            },
+        )
+        .await;
+
+        let moved_resp = send_rpc(
+            &mut cw1,
+            &mut lines1,
+            &RpcRequest::MoveTask {
+                task_id: parent_id,
+                target_project_id: "ds-2".into(),
+            },
+        )
+        .await;
+        match moved_resp {
+            RpcMessage::Ok {
+                task: Some(moved),
+                snapshot: Some(snap),
+                ..
+            } => {
+                assert_eq!(moved.project_id.as_deref(), Some("ds-2"));
+                assert_eq!(snap.open.len(), 2);
+                assert!(snap.open.iter().all(|t| t.project_id.as_deref() == Some("ds-2")));
+                let moved_child = snap.open.iter().find(|t| t.title == "Move child").unwrap();
+                assert_eq!(moved_child.parent_id.as_deref(), Some(moved.id.as_str()));
+            }
+            other => panic!("unexpected move response: {other:?}"),
+        }
+
+        let flush_resp = send_rpc(&mut cw1, &mut lines1, &RpcRequest::Flush).await;
+        match flush_resp {
+            RpcMessage::Ok {
+                snapshot: Some(snap), ..
+            } => {
+                assert_eq!(snap.pending_count, 0);
+                assert_eq!(snap.open.len(), 2);
+                assert!(snap.open.iter().all(|t| t.project_id.as_deref() == Some("ds-2")));
+            }
+            other => panic!("unexpected flush response: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

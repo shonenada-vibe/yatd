@@ -2,8 +2,9 @@ import { useMemo, useState } from "react";
 import { Maximize2, Pin, PinOff, RefreshCw } from "lucide-react";
 
 import { useYatdStore } from "../hooks/useYatdStore";
-import { computeChildProgress, rankTasks } from "../lib/tasks";
+import { collectDescendantIds, computeChildProgress, rankTasks } from "../lib/tasks";
 import type { Project, TaskStatus, TodoTask } from "../types";
+import { TaskContextMenu } from "./TaskContextMenu";
 import { TaskRow } from "./TaskRow";
 
 export function FloatingPanelApp() {
@@ -11,6 +12,11 @@ export function FloatingPanelApp() {
   const [scope, setScope] = useState<string>("today");
   const [alwaysOnTop, setAlwaysOnTop] = useState(true);
   const [input, setInput] = useState("");
+  const [contextMenu, setContextMenu] = useState<{
+    taskId: string;
+    x: number;
+    y: number;
+  } | null>(null);
 
   const snapshot = store.snapshot;
   const projects = snapshot?.settings.projects ?? [];
@@ -68,9 +74,32 @@ export function FloatingPanelApp() {
     } else if (next === "Started") {
       void store.startTask(task.id);
     } else {
-      void store.updateTask(task.id, [{ type: "status", value: next }]);
+      void store.updateTask(task.id, [
+        { type: "status", value: next },
+        ...(task.done ? [{ type: "done" as const, value: false }] : []),
+      ]);
     }
   };
+
+  const handleMoveToProject = async (task: TodoTask, targetProjectId: string) => {
+    await store.moveTask(task.id, targetProjectId);
+  };
+
+  const handleCreateAndMoveToProject = async (task: TodoTask, projectName: string) => {
+    const prevIds = new Set(projects.map((p) => p.dataSourceID));
+    const snap = await store.createProject(projectName);
+    const nextProjects = snap?.settings.projects ?? [];
+    const created =
+      nextProjects.find((p) => !prevIds.has(p.dataSourceID)) ??
+      nextProjects.find(
+        (p) => p.name.trim().toLowerCase() === projectName.trim().toLowerCase(),
+      );
+    if (created) {
+      await handleMoveToProject(task, created.dataSourceID);
+    }
+  };
+
+  const menuTask = contextMenu ? taskMap.get(contextMenu.taskId) ?? null : null;
 
   return (
     <div className="panel-shell">
@@ -135,6 +164,7 @@ export function FloatingPanelApp() {
               parentTask={t.parentId ? taskMap.get(t.parentId) : undefined}
               showProjectBadge={scope === "today" || scope === "reminders"}
               dayStartHour={dayStartHour}
+              onContextMenu={(e) => setContextMenu({ taskId: t.id, x: e.clientX, y: e.clientY })}
               onToggleDone={() =>
                 t.done ? void store.reopenTask(t.id) : void store.completeTask(t.id)
               }
@@ -153,6 +183,25 @@ export function FloatingPanelApp() {
           onChange={(e) => setInput(e.target.value)}
         />
       </form>
+
+      {menuTask && contextMenu && (
+        <TaskContextMenu
+          task={menuTask}
+          projects={projects}
+          subtaskCount={collectDescendantIds(menuTask.id, allTasks).size}
+          x={contextMenu.x}
+          y={contextMenu.y}
+          onClose={() => setContextMenu(null)}
+          onMoveToProject={handleMoveToProject}
+          onCreateAndMoveToProject={handleCreateAndMoveToProject}
+          onStatusChange={handleStatusChange}
+          onToggleDone={(t) =>
+            t.done ? void store.reopenTask(t.id) : void store.completeTask(t.id)
+          }
+          onStart={(t) => void store.startTask(t.id)}
+          onDelete={(t) => void store.trashTask(t.id)}
+        />
+      )}
     </div>
   );
 }

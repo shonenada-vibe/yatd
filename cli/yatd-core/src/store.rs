@@ -10,8 +10,7 @@ use uuid::Uuid;
 
 use crate::coding::NotionError;
 use crate::models::{
-    Horizon, Project, ProjectKind, Schema, SharedSettings, TaskChange, TaskDate, TaskStatus,
-    TodoTask,
+    Project, ProjectKind, Schema, SharedSettings, TaskChange, TaskDate, TaskStatus, TodoTask,
 };
 use crate::notion::{NotionSettingsDocument, NotionSource, NotionTransport};
 use crate::planner::Planner;
@@ -872,10 +871,9 @@ impl SyncEngine {
         Ok(())
     }
 
-    /// Creates a 1-day `Daily` child task linked to a `Long-term` parent task.
+    /// Creates a child subtask linked to a parent task.
     pub fn build_slice_draft(parent: &TodoTask, title: &str, today: chrono::NaiveDate) -> TodoTask {
         let mut draft = TodoTask::new_draft(title);
-        draft.horizon = Horizon::Daily;
         draft.status = TaskStatus::Open;
         draft.date = Some(TaskDate::all_day_local(today));
         draft.project_id = parent.project_id.clone();

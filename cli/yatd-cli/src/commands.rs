@@ -10,9 +10,9 @@ use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
 use yatd_core::{
     config_dir, data_dir, detect_repo, match_project_for_repo, resolve_agent_sync_scope,
-    resolve_auth, resolve_machine_name, AgentSession, AgentSyncScope, ConnectionMode, Horizon,
-    LocalConfig, LocalStore, NotionSource, Planner, Priority, Project, ProjectKind, QuickAdd,
-    ResolvedAuth, StoreSnapshot, SyncEngine, TaskChange, TaskDate, TaskStatus, TodoTask,
+    resolve_auth, resolve_machine_name, AgentSession, AgentSyncScope, ConnectionMode, LocalConfig,
+    LocalStore, NotionSource, Planner, Priority, Project, ProjectKind, QuickAdd, ResolvedAuth,
+    StoreSnapshot, SyncEngine, TaskChange, TaskDate, TaskStatus, TodoTask,
 };
 
 use crate::ipc::{build_transport, DaemonClient, RpcMessage, RpcRequest};
@@ -43,14 +43,6 @@ pub struct LsArgs {
     /// Show all projects + Global + Personal
     #[arg(short, long)]
     pub all: bool,
-
-    /// Show only Daily (1-day) tasks
-    #[arg(long)]
-    pub daily: bool,
-
-    /// Show only Long-term tasks
-    #[arg(long)]
-    pub long_term: bool,
 
     /// Show only tasks needing attention (Blocked, Review, or Overdue)
     #[arg(long)]
@@ -165,7 +157,7 @@ impl AgentLinkFlags {
 
 #[derive(Args, Debug)]
 pub struct AddArgs {
-    /// Task text (supports @HH:mm, ^HH:mm, !h/!m/!l, *daily/*weekdays, +lt, #project, #g, #p, >ID, ?status)
+    /// Task text (supports @HH:mm, ^HH:mm, !h/!m/!l, *daily/*weekdays, ~, #project, #g, #p, >ID, ?status)
     pub text: Vec<String>,
 
     /// Project name, ID, or "." for current repo
@@ -180,15 +172,11 @@ pub struct AddArgs {
     #[arg(short = 'P', long)]
     pub personal: bool,
 
-    /// Create as a Long-term task
-    #[arg(long)]
-    pub long_term: bool,
-
     /// Due date (YYYY-MM-DD)
     #[arg(long)]
     pub due: Option<String>,
 
-    /// Parent Long-term task ID
+    /// Parent task ID
     #[arg(long)]
     pub parent: Option<String>,
 
@@ -340,9 +328,6 @@ pub struct EditArgs {
     /// New priority: high, medium, low, or none
     #[arg(long)]
     pub priority: Option<String>,
-    /// Horizon: daily or long-term
-    #[arg(long)]
-    pub horizon: Option<String>,
     /// Due date (YYYY-MM-DD) or "none" to clear
     #[arg(long)]
     pub due: Option<String>,
@@ -352,7 +337,7 @@ pub struct EditArgs {
     /// Clear notes text
     #[arg(long)]
     pub clear_note: bool,
-    /// Parent Long-term task ID or "none" to clear
+    /// Parent task ID or "none" to clear
     #[arg(long)]
     pub parent: Option<String>,
     /// Flush change to Notion before exiting (also enabled by YATD_WAIT=1)
@@ -491,7 +476,6 @@ struct LsJsonRow<'a> {
     title: &'a str,
     project: String,
     project_kind: ProjectKind,
-    horizon: Horizon,
     status: TaskStatus,
     done: bool,
     priority: Option<Priority>,
@@ -588,12 +572,6 @@ pub async fn cmd_ls(args: LsArgs) -> Result<()> {
             }
         })
         .filter(|t| {
-            if args.daily && t.horizon != Horizon::Daily {
-                return false;
-            }
-            if args.long_term && t.horizon != Horizon::LongTerm {
-                return false;
-            }
             if args.needs_me {
                 let overdue = planner.bucket(t, now) == Some(yatd_core::Bucket::Overdue);
                 if !(t.status.needs_attention() || overdue) {
@@ -630,12 +608,7 @@ pub async fn cmd_ls(args: LsArgs) -> Result<()> {
         ordered.sort_by(|a, b| a.project_id.cmp(&b.project_id)
             .then(a.title.cmp(&b.title)).then(a.created_time.cmp(&b.created_time)));
     } else {
-        if !args.long_term {
-            ordered.extend(planner.ranked_daily(&scoped, now));
-        }
-        if !args.daily {
-            ordered.extend(planner.ranked_long_term(&scoped));
-        }
+        ordered.extend(planner.ranked(&scoped, now));
         if args.done {
             ordered.extend(scoped.iter().filter(|t| t.done));
         }
@@ -656,7 +629,6 @@ pub async fn cmd_ls(args: LsArgs) -> Result<()> {
                     title: &t.title,
                     project: proj.map(|p| p.name.clone()).unwrap_or_else(|| "Tasks".into()),
                     project_kind: proj.map(|p| p.kind).unwrap_or(ProjectKind::Project),
-                    horizon: t.horizon,
                     status: t.status,
                     done: t.done,
                     priority: t.priority,
@@ -698,11 +670,6 @@ pub async fn cmd_ls(args: LsArgs) -> Result<()> {
             .and_then(|id| project_map.get(id).copied())
             .map(|p| p.name.as_str())
             .unwrap_or("Tasks");
-        let hz = if t.horizon == Horizon::LongTerm {
-            "LT"
-        } else {
-            "DAY"
-        };
         let pri = match t.priority {
             Some(Priority::High) => "!h",
             Some(Priority::Medium) => "!m",
@@ -716,7 +683,7 @@ pub async fn cmd_ls(args: LsArgs) -> Result<()> {
         let agent_tag = format_agent_summary(t);
         let mark = if t.done { "✓" } else { "○" };
         println!(
-            "{indent}{mark} {:<8} [{hz}] {:<7} {pri} {:<12} {}{prog}{parent_tag}{agent_tag}",
+            "{indent}{mark} {:<8} {:<7} {pri} {:<12} {}{prog}{parent_tag}{agent_tag}",
             t.display_id(),
             t.status.as_str(),
             proj,
@@ -845,12 +812,6 @@ pub async fn cmd_add(args: AddArgs) -> Result<()> {
     let mut draft = QuickAdd::parse(&raw_text, today, &snapshot.settings.projects)
         .ok_or_else(|| anyhow!("Task title cannot be empty"))?;
 
-    if args.long_term {
-        draft.horizon = Horizon::LongTerm;
-        if args.due.is_none() {
-            draft.date = None;
-        }
-    }
     if let Some(ref due) = args.due {
         let day = NaiveDate::parse_from_str(due, "%Y-%m-%d")
             .map_err(|_| anyhow!("Invalid --due date `{due}` (expected YYYY-MM-DD)"))?;
@@ -1296,7 +1257,6 @@ pub async fn cmd_show(args: ShowArgs) -> Result<()> {
         "Project:  {}",
         project.as_ref().map(|p| p.name.as_str()).unwrap_or("Tasks")
     );
-    println!("Horizon:  {}", task.horizon.as_str());
     println!("Status:   {}", task.status.as_str());
     println!("Done:     {}", task.done);
     if let Some(pri) = task.priority {
@@ -1387,14 +1347,6 @@ pub async fn cmd_edit(args: EditArgs) -> Result<()> {
                 anyhow!("Invalid priority `{pri_str}` (expected high|medium|low|none)")
             })?;
             changes.push(TaskChange::Priority(Some(pri)));
-        }
-    }
-    if let Some(ref hz_str) = args.horizon {
-        let hz = Horizon::from_str_opt(hz_str)
-            .ok_or_else(|| anyhow!("Invalid horizon `{hz_str}` (expected daily|long-term)"))?;
-        changes.push(TaskChange::Horizon(hz));
-        if hz == Horizon::LongTerm && args.due.is_none() {
-            changes.push(TaskChange::Date(None));
         }
     }
     if let Some(ref due_str) = args.due {

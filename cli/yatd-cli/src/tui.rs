@@ -16,12 +16,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 use ratatui::Terminal;
 use yatd_core::{
-    data_dir, detect_repo, match_project_for_repo, Horizon, LocalStore, Planner, Priority, Project,
+    data_dir, detect_repo, match_project_for_repo, LocalStore, Planner, Priority, Project,
     ProjectKind, QuickAdd, StoreSnapshot, TaskChange, TaskDate, TaskStatus, TodoTask,
 };
 
 use crate::commands::resolve_project_target;
-use crate::herdr::{report_pane_metadata_best_effort, HorizonArg};
+use crate::herdr::report_pane_metadata_best_effort;
 use crate::ipc::{DaemonClient, RpcMessage, RpcRequest};
 
 #[derive(Args, Debug)]
@@ -33,10 +33,6 @@ pub struct TuiArgs {
     /// Scope: ".", "global", "personal", "global,personal", "all", or project name
     #[arg(long, default_value = ".")]
     pub scope: String,
-
-    /// Initial horizon tab: all, daily, or long-term
-    #[arg(long, value_enum, default_value_t = HorizonArg::All)]
-    pub horizon: HorizonArg,
 
     /// Compact layout for narrow Herdr split panes
     #[arg(long)]
@@ -53,41 +49,33 @@ pub struct TuiArgs {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
-    Daily = 0,
-    LongTerm = 1,
-    GlobalPersonal = 2,
-    All = 3,
+    Tasks = 0,
+    GlobalPersonal = 1,
+    All = 2,
 }
 
 impl ActiveTab {
-    fn titles() -> [&'static str; 4] {
-        ["1 Daily", "2 Long-term", "3 Global+Personal", "4 All"]
+    fn titles() -> [&'static str; 3] {
+        ["1 Tasks", "2 Global+Personal", "3 All"]
     }
 
-    fn from_horizon(h: HorizonArg, scope: &str) -> Self {
+    fn from_scope(scope: &str) -> Self {
         let lower = scope.to_ascii_lowercase();
         if lower == "global" || lower == "personal" || lower == "global,personal" {
             return ActiveTab::GlobalPersonal;
         }
-        match h {
-            HorizonArg::Daily => ActiveTab::Daily,
-            HorizonArg::LongTerm => ActiveTab::LongTerm,
-            HorizonArg::All => {
-                if lower == "all" {
-                    ActiveTab::All
-                } else {
-                    ActiveTab::Daily
-                }
-            }
+        if lower == "all" {
+            ActiveTab::All
+        } else {
+            ActiveTab::Tasks
         }
     }
 
     fn next(self) -> Self {
         match self {
-            ActiveTab::Daily => ActiveTab::LongTerm,
-            ActiveTab::LongTerm => ActiveTab::GlobalPersonal,
+            ActiveTab::Tasks => ActiveTab::GlobalPersonal,
             ActiveTab::GlobalPersonal => ActiveTab::All,
-            ActiveTab::All => ActiveTab::Daily,
+            ActiveTab::All => ActiveTab::Tasks,
         }
     }
 }
@@ -132,7 +120,7 @@ impl AppState {
         Self {
             snapshot,
             scope_expr: scope_expr.clone(),
-            tab: ActiveTab::from_horizon(args.horizon, &scope_expr),
+            tab: ActiveTab::from_scope(&scope_expr),
             compact: args.compact,
             needs_me: args.needs_me,
             connected,
@@ -335,35 +323,14 @@ impl AppState {
             .cloned()
             .collect();
 
-        let mut rows: Vec<TodoTask> = match self.tab {
-            ActiveTab::Daily => planner
-                .ranked_daily(&filtered_open, now)
-                .into_iter()
-                .cloned()
-                .collect(),
-            ActiveTab::LongTerm => planner
-                .ranked_long_term(&filtered_open)
-                .into_iter()
-                .cloned()
-                .collect(),
-            ActiveTab::GlobalPersonal | ActiveTab::All => {
-                let mut combined: Vec<TodoTask> = planner
-                    .ranked_daily(&filtered_open, now)
-                    .into_iter()
-                    .cloned()
-                    .collect();
-                combined.extend(
-                    planner
-                        .ranked_long_term(&filtered_open)
-                        .into_iter()
-                        .cloned(),
-                );
-                combined
-            }
-        };
+        let mut rows: Vec<TodoTask> = planner
+            .ranked(&filtered_open, now)
+            .into_iter()
+            .cloned()
+            .collect();
 
-        // Also show tasks completed today at the bottom of Daily/Global+Personal/All
-        if self.tab != ActiveTab::LongTerm && !self.needs_me {
+        // Also show tasks completed today at the bottom
+        if !self.needs_me {
             let mut done_rows: Vec<TodoTask> = self
                 .snapshot
                 .done_today
@@ -626,10 +593,9 @@ async fn handle_key(
             app.selected = app.selected.saturating_sub(1);
         }
         KeyCode::Tab => app.tab = app.tab.next(),
-        KeyCode::Char('1') => app.tab = ActiveTab::Daily,
-        KeyCode::Char('2') => app.tab = ActiveTab::LongTerm,
-        KeyCode::Char('3') => app.tab = ActiveTab::GlobalPersonal,
-        KeyCode::Char('4') => app.tab = ActiveTab::All,
+        KeyCode::Char('1') => app.tab = ActiveTab::Tasks,
+        KeyCode::Char('2') => app.tab = ActiveTab::GlobalPersonal,
+        KeyCode::Char('3') => app.tab = ActiveTab::All,
         KeyCode::Char('a') => {
             app.mode = InputMode::QuickAdd;
             app.input_buf.clear();
@@ -685,31 +651,6 @@ async fn handle_key(
                     RpcRequest::UpdateTask {
                         task_id: t.id,
                         changes: vec![TaskChange::Priority(next_pri)],
-                    },
-                    client,
-                )
-                .await;
-            }
-        }
-        KeyCode::Char('h') => {
-            if let Some(t) = app.selected_task(rows) {
-                let day_start = app.snapshot.settings.day_start_hour.unwrap_or(4);
-                let today = Planner::new(day_start).today_date(Utc::now());
-                let changes = match t.horizon {
-                    Horizon::Daily => vec![
-                        TaskChange::Horizon(Horizon::LongTerm),
-                        TaskChange::Date(None),
-                    ],
-                    Horizon::LongTerm => vec![
-                        TaskChange::Horizon(Horizon::Daily),
-                        TaskChange::Date(Some(TaskDate::all_day_local(today))),
-                    ],
-                };
-                send_rpc(
-                    app,
-                    RpcRequest::UpdateTask {
-                        task_id: t.id,
-                        changes,
                     },
                     client,
                 )
@@ -789,10 +730,6 @@ async fn submit_input(
             let today = Planner::new(day_start).today_date(Utc::now());
             if let Some(mut draft) = QuickAdd::parse(&text, today, &app.snapshot.settings.projects)
             {
-                if app.tab == ActiveTab::LongTerm && !text.contains("+lt") {
-                    draft.horizon = yatd_core::Horizon::LongTerm;
-                    draft.date = None;
-                }
                 if draft.project_id.is_none() {
                     if app.tab == ActiveTab::GlobalPersonal {
                         draft.project_id = app
@@ -1070,11 +1007,11 @@ fn draw_ui(
         InputMode::QuickAdd => Line::from(vec![
             Span::styled("Add> ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
             Span::raw(&app.input_buf),
-            Span::styled("  (@10:00 !h +lt #g #p >ID ?blocked)", Style::default().fg(Color::DarkGray)),
+            Span::styled("  (@10:00 !h ~ #g #p >ID ?blocked)", Style::default().fg(Color::DarkGray)),
         ]),
         InputMode::Slice { parent_title, .. } => Line::from(vec![
             Span::styled(
-                format!("Slice `{parent_title}` -> Today> "),
+                format!("Subtask `{parent_title}`> "),
                 Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
             ),
             Span::raw(&app.input_buf),
@@ -1109,7 +1046,7 @@ fn draw_ui(
                 ))
             } else {
                 Line::from(Span::styled(
-                    "j/k move · Space done · p start · s status · ! pri · h horizon · a add · e edit · d del · / filter · f needs-me · P proj · r sync · ? help · q quit",
+                    "j/k move · Space done · p start · s status · ! pri · a add · e edit · d del · / filter · f needs-me · P proj · r sync · ? help · q quit",
                     Style::default().fg(Color::Gray),
                 ))
             }
@@ -1246,10 +1183,6 @@ fn draw_inspector_pane(
             Span::raw(t.status.as_str().to_string()),
         ]),
         Line::from(vec![
-            Span::styled("Horizon:  ", Style::default().fg(Color::DarkGray)),
-            Span::raw(t.horizon.as_str().to_string()),
-        ]),
-        Line::from(vec![
             Span::styled("Priority: ", Style::default().fg(Color::DarkGray)),
             Span::raw(
                 t.priority
@@ -1349,15 +1282,15 @@ fn draw_help_overlay(f: &mut ratatui::Frame, area: Rect) {
     let help = Paragraph::new(
         "Navigation & Filtering:\n\
          • j / k / ↑ / ↓   Move selection\n\
-         • Tab / 1-4       Switch Daily / Long-term / Global+Personal / All\n\
+         • Tab / 1-3       Switch Tasks / Global+Personal / All\n\
          • /               Search/filter tasks (Esc clears)\n\
          • f / P           Toggle Needs-Me / Cycle Project filter\n\n\
          Actions:\n\
          • Space / x       Complete or reopen task\n\
          • p               Start / record start time\n\
-         • s / ! / h       Cycle status / Cycle priority / Toggle Daily↔Long-term\n\
+         • s / !           Cycle status / Cycle priority\n\
          • a / e / n       Quick add / Edit title / Edit note\n\
-         • S / c           Slice Long-term -> Today / Carry over to Today\n\
+         • S / c           Add subtask / Carry over to Today\n\
          • d / Del         Delete (trash) task with confirmation\n\
          • r / R / o / q   Delta sync / Full reconcile / Open in Notion / Quit",
     )
@@ -1374,7 +1307,6 @@ mod tests {
         TuiArgs {
             project: None,
             scope: scope.to_string(),
-            horizon: HorizonArg::All,
             compact: false,
             needs_me: false,
             no_daemon: true,
@@ -1383,8 +1315,8 @@ mod tests {
 
     #[test]
     fn scope_all_starts_on_all_tab() {
-        assert_eq!(ActiveTab::from_horizon(HorizonArg::All, "all"), ActiveTab::All);
-        assert_eq!(ActiveTab::from_horizon(HorizonArg::All, "."), ActiveTab::Daily);
+        assert_eq!(ActiveTab::from_scope("all"), ActiveTab::All);
+        assert_eq!(ActiveTab::from_scope("."), ActiveTab::Tasks);
     }
 
     #[test]

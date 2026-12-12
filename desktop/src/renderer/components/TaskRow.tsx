@@ -13,7 +13,9 @@ import {
   Bucket,
   ChildProgress,
   displayTaskId,
+  formatFullDate,
   formatFullDateTime,
+  formatRelativeDate,
   formatRelativeDateTime,
   formatRelativeTimeRange,
   statusCycleNext,
@@ -65,6 +67,8 @@ export function TaskRow({
   const bucket = taskBucket(task, now, dayStartHour);
   const canStart = !task.done && task.repeat == null && !task.startedAt;
   const agentSummary = summarizeAgentSessions(task.agentSessions);
+  const dueDateLabel =
+    task.date && !task.date.hasTime ? formatRelativeDate(task.date.start, false, now) : null;
   const priClass =
     task.priority === "High" ? "high" : task.priority === "Medium" ? "medium" : "";
 
@@ -146,17 +150,37 @@ export function TaskRow({
             </span>
           )}
 
+          {dueDateLabel && dueDateLabel !== "Today" && !task.done && (
+            <span title={`Due: ${formatFullDate(task.date!.start, false)}`}>
+              Due {dueDateLabel}
+            </span>
+          )}
+
           {task.plannedStart && !task.date?.hasTime && (
             <span title={`Planned: ${formatFullDateTime(task.plannedStart)}`}>
               Plan {formatRelativeDateTime(task.plannedStart, now)}
             </span>
           )}
 
-          {task.startedAt && !task.done && (
+          {task.done && task.finishedAt ? (
+            <span title={`Finished: ${formatFullDateTime(task.finishedAt)}`}>
+              ✓ {formatRelativeDateTime(task.finishedAt, now)}
+            </span>
+          ) : task.startedAt && !task.done ? (
             <span title={`Started: ${formatFullDateTime(task.startedAt)}`}>
               ▶ {formatRelativeDateTime(task.startedAt, now)}
             </span>
-          )}
+          ) : task.createdTime ? (
+            <span
+              title={
+                task.lastEditedTime && task.lastEditedTime !== task.createdTime
+                  ? `Created: ${formatFullDateTime(task.createdTime)}\nUpdated: ${formatFullDateTime(task.lastEditedTime)}`
+                  : `Created: ${formatFullDateTime(task.createdTime)}`
+              }
+            >
+              Created {formatRelativeDateTime(task.createdTime, now)}
+            </span>
+          ) : null}
 
           {task.repeat && <span>↻ {task.repeat}</span>}
 

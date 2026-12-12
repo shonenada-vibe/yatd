@@ -76,32 +76,6 @@ impl Repeat {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-pub enum Horizon {
-    #[default]
-    #[serde(rename = "Daily")]
-    Daily,
-    #[serde(rename = "Long-term")]
-    LongTerm,
-}
-
-impl Horizon {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Horizon::Daily => "Daily",
-            Horizon::LongTerm => "Long-term",
-        }
-    }
-
-    pub fn from_str_opt(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "daily" => Some(Horizon::Daily),
-            "long-term" | "longterm" | "lt" => Some(Horizon::LongTerm),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum TaskStatus {
     #[default]
     #[serde(rename = "Open")]
@@ -261,8 +235,6 @@ pub struct TodoTask {
 
     // New v2 properties (backward-compatible)
     #[serde(default)]
-    pub horizon: Horizon,
-    #[serde(default)]
     pub status: TaskStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
@@ -291,7 +263,6 @@ impl TodoTask {
             last_edited_time: None,
             url: None,
             project_id: None,
-            horizon: Horizon::Daily,
             status: TaskStatus::Open,
             parent_id: None,
             notes: None,
@@ -305,7 +276,6 @@ impl TodoTask {
         self.project_id == other.project_id
             && self.title.trim() == other.title.trim()
             && self.parent_id == other.parent_id
-            && self.horizon == other.horizon
             && self.date == other.date
             && self.repeat == other.repeat
     }
@@ -475,7 +445,6 @@ impl TodoTask {
                 TaskChange::StartedAt(d) => t.started_at = *d,
                 TaskChange::FinishedAt(d) => t.finished_at = *d,
                 TaskChange::PlannedStart(d) => t.planned_start = *d,
-                TaskChange::Horizon(h) => t.horizon = *h,
                 TaskChange::Status(s) => t.status = *s,
                 TaskChange::ParentId(p) => t.parent_id = p.clone(),
                 TaskChange::Notes(n) => t.notes = n.clone(),
@@ -513,7 +482,6 @@ pub enum TaskChange {
     StartedAt(Option<DateTime<Utc>>),
     FinishedAt(Option<DateTime<Utc>>),
     PlannedStart(Option<DateTime<Utc>>),
-    Horizon(Horizon),
     Status(TaskStatus),
     ParentId(Option<String>),
     Notes(Option<String>),
@@ -694,7 +662,6 @@ impl Schema {
     pub const PLANNED_START: &'static str = "Plan Start";
 
     // New v2 properties
-    pub const HORIZON: &'static str = "Horizon";
     pub const STATUS: &'static str = "Status";
     pub const PARENT_ID: &'static str = "Parent ID";
     pub const NOTES: &'static str = "Notes";
@@ -713,17 +680,6 @@ impl Schema {
             (Self::STARTED, json!({ "date": {} })),
             (Self::FINISHED, json!({ "date": {} })),
             (Self::PLANNED_START, json!({ "date": {} })),
-            (
-                Self::HORIZON,
-                json!({
-                    "select": {
-                        "options": [
-                            { "name": "Daily", "color": "blue" },
-                            { "name": "Long-term", "color": "purple" }
-                        ]
-                    }
-                }),
-            ),
             (
                 Self::STATUS,
                 json!({
@@ -790,14 +746,6 @@ impl Schema {
             Self::STARTED: { "date": {} },
             Self::FINISHED: { "date": {} },
             Self::PLANNED_START: { "date": {} },
-            Self::HORIZON: {
-                "select": {
-                    "options": [
-                        { "name": "Daily", "color": "blue" },
-                        { "name": "Long-term", "color": "purple" }
-                    ]
-                }
-            },
             Self::STATUS: {
                 "select": {
                     "options": [

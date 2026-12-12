@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone, Utc, Weekday};
 
-use crate::models::{Horizon, Project, Repeat, ScheduleRule, TaskChange, TaskDate, TaskStatus, TodoTask};
+use crate::models::{Project, Repeat, ScheduleRule, TaskChange, TaskDate, TaskStatus, TodoTask};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Bucket {
@@ -13,6 +13,7 @@ pub enum Bucket {
     Today = 4,
     Later = 5,
     Someday = 6,
+    Upcoming = 7,
 }
 
 #[derive(Debug, Clone)]
@@ -69,7 +70,7 @@ impl Planner {
         if let Some(ref date) = task.date {
             if date.has_time {
                 if date.start >= end {
-                    return None;
+                    return Some(Bucket::Upcoming);
                 }
                 if date.start < start {
                     return Some(Bucket::Overdue);
@@ -96,7 +97,7 @@ impl Planner {
 
         let day_local = local_midnight(day_dt.with_timezone(&Local).date_naive());
         if day_local >= end {
-            return None;
+            return Some(Bucket::Upcoming);
         }
         if day_local < start {
             return Some(Bucket::Overdue);
@@ -127,11 +128,10 @@ impl Planner {
         }
     }
 
-    /// Ranks daily tasks for today, matching Swift `Planner.ranked` + `NeedsAttention` first.
-    pub fn ranked_daily<'a>(&self, tasks: &'a [TodoTask], now: DateTime<Utc>) -> Vec<&'a TodoTask> {
+    /// Ranks all unfinished tasks by attention/progress/urgency/schedule/priority/created time.
+    pub fn ranked<'a>(&self, tasks: &'a [TodoTask], now: DateTime<Utc>) -> Vec<&'a TodoTask> {
         let mut with_bucket: Vec<(&TodoTask, Bucket)> = tasks
             .iter()
-            .filter(|t| t.horizon == Horizon::Daily)
             .filter_map(|t| self.bucket(t, now).map(|b| (t, b)))
             .collect();
 
@@ -151,6 +151,15 @@ impl Planner {
                     }
                 }
             }
+            if *ba == Bucket::Upcoming {
+                let da = a.date.as_ref().map(|d| d.start).or(a.planned_start);
+                let db = b.date.as_ref().map(|d| d.start).or(b.planned_start);
+                if let (Some(da), Some(db)) = (da, db) {
+                    if da != db {
+                        return da.cmp(&db);
+                    }
+                }
+            }
             let pa = a.priority.map(|p| p.rank()).unwrap_or(2);
             let pb = b.priority.map(|p| p.rank()).unwrap_or(2);
             if pa != pb {
@@ -167,43 +176,7 @@ impl Planner {
         with_bucket.into_iter().map(|(t, _)| t).collect()
     }
 
-    /// Sorts long-term tasks by status (`Started` -> `Blocked/Review` -> `Ready` -> `Open`),
-    /// then due date, then priority, then order/created_time.
-    pub fn ranked_long_term<'a>(&self, tasks: &'a [TodoTask]) -> Vec<&'a TodoTask> {
-        let mut list: Vec<&TodoTask> = tasks
-            .iter()
-            .filter(|t| !t.done && t.status != TaskStatus::Done && t.horizon == Horizon::LongTerm)
-            .collect();
-
-        list.sort_by(|a, b| {
-            let sa = long_term_status_rank(a.status);
-            let sb = long_term_status_rank(b.status);
-            if sa != sb {
-                return sa.cmp(&sb);
-            }
-            match (a.date.as_ref().map(|d| d.start), b.date.as_ref().map(|d| d.start)) {
-                (Some(da), Some(db)) if da != db => return da.cmp(&db),
-                (Some(_), None) => return std::cmp::Ordering::Less,
-                (None, Some(_)) => return std::cmp::Ordering::Greater,
-                _ => {}
-            }
-            let pa = a.priority.map(|p| p.rank()).unwrap_or(2);
-            let pb = b.priority.map(|p| p.rank()).unwrap_or(2);
-            if pa != pb {
-                return pa.cmp(&pb);
-            }
-            let oa = a.order.unwrap_or(f64::MAX);
-            let ob = b.order.unwrap_or(f64::MAX);
-            if oa != ob {
-                return oa.partial_cmp(&ob).unwrap_or(std::cmp::Ordering::Equal);
-            }
-            a.created_time.cmp(&b.created_time)
-        });
-
-        list
-    }
-
-    /// Computes `(done_children, total_children)` for each parent long-term task ID.
+    /// Computes `(done_children, total_children)` for each parent task ID.
     pub fn child_progress(&self, tasks: &[TodoTask]) -> HashMap<String, (usize, usize)> {
         let mut map: HashMap<String, (usize, usize)> = HashMap::new();
         for task in tasks {
@@ -218,14 +191,12 @@ impl Planner {
         map
     }
 
-    /// Unfinished 1-day tasks from before today (excluding recurring tasks that auto-rollover).
-    pub fn overdue_daily<'a>(&self, tasks: &'a [TodoTask], now: DateTime<Utc>) -> Vec<&'a TodoTask> {
+    /// Unfinished tasks whose due date is before today (excluding recurring tasks that auto-rollover).
+    pub fn overdue_tasks<'a>(&self, tasks: &'a [TodoTask], now: DateTime<Utc>) -> Vec<&'a TodoTask> {
         tasks
             .iter()
             .filter(|t| {
-                t.horizon == Horizon::Daily
-                    && t.repeat.is_none()
-                    && self.bucket(t, now) == Some(Bucket::Overdue)
+                t.repeat.is_none() && self.bucket(t, now) == Some(Bucket::Overdue)
             })
             .collect()
     }
@@ -416,17 +387,6 @@ fn rule_matches(rule: &ScheduleRule, today: u8, yesterday: u8, minute: i32) -> b
     }
     (contains_day(today) && minute >= rule.start_minute)
         || (contains_day(yesterday) && minute < rule.end_minute)
-}
-
-fn long_term_status_rank(s: TaskStatus) -> u8 {
-    match s {
-        TaskStatus::Started => 0,
-        TaskStatus::Blocked => 1,
-        TaskStatus::Review => 2,
-        TaskStatus::Ready => 3,
-        TaskStatus::Open => 4,
-        TaskStatus::Done => 5,
-    }
 }
 
 fn is_same_occurrence(a: &TodoTask, b: &TodoTask) -> bool {

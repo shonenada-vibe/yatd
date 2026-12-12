@@ -5,18 +5,26 @@ import { describe, expect, it } from "vitest";
 
 import { resolveAssetPath } from "../../main/assetPaths";
 import { createNdjsonParser, locateYatdBinary } from "../../main/daemon";
+import {
+  readWindowStates,
+  sanitizeWindowState,
+  WindowStateStore,
+  writeWindowStates,
+} from "../../main/windowState";
 import type { TodoTask } from "../types";
 import {
   buildChildMap,
   collectDescendantIds,
+  collectDistinctAgents,
   computeChildProgress,
+  filterAndSortTasks,
+  formatRelativeDate,
   formatRelativeDateTime,
   formatRelativeTimeRange,
   formatShortTime,
-  getOverdueDailyTasks,
+  getOverdueTasks,
   getRootTasksForList,
-  rankDailyTasks,
-  rankLongTermTasks,
+  rankTasks,
   summarizeAgentSessions,
 } from "./tasks";
 
@@ -26,7 +34,6 @@ function makeTask(overrides: Partial<TodoTask>): TodoTask {
     title: "Task",
     done: false,
     createdTime: "2026-12-03T01:00:00.000Z",
-    horizon: "Daily",
     status: "Open",
     ...overrides,
   };
@@ -50,7 +57,7 @@ describe("createNdjsonParser", () => {
 describe("task ranking and progress helpers", () => {
   const now = new Date(2026, 11, 3, 10, 0, 0);
 
-  it("ranks blocked/review, started, overdue, and priority daily tasks", () => {
+  it("ranks blocked/review, started, overdue, today, and upcoming tasks", () => {
     const tTodayLow = makeTask({
       id: "low",
       priority: "Low",
@@ -71,30 +78,45 @@ describe("task ranking and progress helpers", () => {
       startedAt: "2026-12-03T08:00:00.000Z",
       date: { start: "2026-12-03", hasTime: false },
     });
+    const tUpcomingLater = makeTask({
+      id: "upcoming-later",
+      date: { start: "2026-12-10", hasTime: false },
+    });
+    const tUpcomingSoon = makeTask({
+      id: "upcoming-soon",
+      date: { start: "2026-12-05", hasTime: false },
+    });
 
-    const ranked = rankDailyTasks([tTodayLow, tBlocked, tOverdue, tStarted], now, 4);
-    expect(ranked.map((t) => t.id)).toEqual(["blocked", "started", "overdue", "low"]);
-    expect(getOverdueDailyTasks([tTodayLow, tOverdue], now, 4).map((t) => t.id)).toEqual([
+    const ranked = rankTasks(
+      [tUpcomingLater, tTodayLow, tBlocked, tOverdue, tStarted, tUpcomingSoon],
+      now,
+      4,
+    );
+    expect(ranked.map((t) => t.id)).toEqual([
+      "blocked",
+      "started",
+      "overdue",
+      "low",
+      "upcoming-soon",
+      "upcoming-later",
+    ]);
+    expect(getOverdueTasks([tTodayLow, tOverdue, tUpcomingSoon], now, 4).map((t) => t.id)).toEqual([
       "overdue",
     ]);
   });
 
-  it("sorts long-term tasks and computes child progress", () => {
-    const ltOpen = makeTask({ id: "lt-open", horizon: "Long-term", status: "Open" });
-    const ltStarted = makeTask({ id: "lt-started", horizon: "Long-term", status: "Started" });
+  it("computes child progress across tasks", () => {
+    const parentStarted = makeTask({ id: "p-started", status: "Started" });
     const childDone = makeTask({
       id: "c1",
       done: true,
       status: "Done",
-      parentId: "lt-started",
+      parentId: "p-started",
     });
-    const childOpen = makeTask({ id: "c2", parentId: "lt-started" });
+    const childOpen = makeTask({ id: "c2", parentId: "p-started" });
 
-    const rankedLt = rankLongTermTasks([ltOpen, ltStarted, childDone, childOpen]);
-    expect(rankedLt.map((t) => t.id)).toEqual(["lt-started", "lt-open"]);
-
-    const progress = computeChildProgress([ltStarted, childDone, childOpen]);
-    expect(progress.get("lt-started")).toEqual({ done: 1, total: 2, needsReview: 0 });
+    const progress = computeChildProgress([parentStarted, childDone, childOpen]);
+    expect(progress.get("p-started")).toEqual({ done: 1, total: 2, needsReview: 0 });
   });
 
   it("tracks review/blocked subtask counts, nested roots, and cyclic descendants", () => {
@@ -217,5 +239,242 @@ describe("date and time formatting", () => {
     expect(formatRelativeTimeRange(todayStart, tomorrowEnd, now)).toBe(
       `Today ${formatShortTime(todayStart)}–Tomorrow ${formatShortTime(tomorrowEnd)}`,
     );
+  });
+
+  it("formats date-only values as Today, Yesterday, Tomorrow, or calendar dates", () => {
+    expect(formatRelativeDate("2026-12-12", false, now)).toBe("Today");
+    expect(formatRelativeDate("2026-12-11", false, now)).toBe("Yesterday");
+    expect(formatRelativeDate("2026-12-13", false, now)).toBe("Tomorrow");
+
+    const sameYearDate = formatRelativeDate("2026-12-05", false, now);
+    expect(sameYearDate).not.toContain("Today");
+    expect(sameYearDate).not.toContain("Yesterday");
+    expect(sameYearDate).not.toContain("2026");
+
+    expect(formatRelativeDate("2025-11-20", false, now)).toContain("2025");
+  });
+});
+
+describe("filterAndSortTasks and collectDistinctAgents", () => {
+  const projectNames = new Map<string, string>([
+    ["p-alpha", "Alpha"],
+    ["p-beta", "Beta"],
+  ]);
+
+  const tasks: TodoTask[] = [
+    makeTask({
+      id: "t1",
+      shortId: "ALP-1",
+      title: "Fix upload retry",
+      projectId: "p-alpha",
+      status: "Review",
+      priority: "Low",
+      createdTime: "2026-12-10T08:00:00.000Z",
+      startedAt: "2026-12-10T09:00:00.000Z",
+      lastEditedTime: "2026-12-12T10:00:00.000Z",
+      agentSessions: [{ agent: "codex", sessionId: "s1", machine: "mac-mini" }],
+    }),
+    makeTask({
+      id: "t2",
+      shortId: "BET-2",
+      title: "Audit sync logs",
+      projectId: "p-beta",
+      status: "Started",
+      priority: "High",
+      createdTime: "2026-12-12T06:00:00.000Z",
+      startedAt: "2026-12-12T07:00:00.000Z",
+      lastEditedTime: "2026-12-12T07:30:00.000Z",
+      agentSessions: [{ agent: "Antigravity", sessionId: "s2", machine: "macbook" }],
+    }),
+    makeTask({
+      id: "t3",
+      shortId: "ALP-3",
+      title: "Draft onboarding notes",
+      projectId: "p-alpha",
+      status: "Open",
+      priority: undefined,
+      createdTime: "2026-12-11T12:00:00.000Z",
+      lastEditedTime: "2026-12-11T12:00:00.000Z",
+    }),
+    makeTask({
+      id: "t4",
+      shortId: "BET-4",
+      title: "Blocked schema check",
+      projectId: "p-beta",
+      status: "Blocked",
+      priority: "Medium",
+      createdTime: "2026-12-09T12:00:00.000Z",
+      agentSessions: [{ agent: "CODEX", sessionId: "s4" }],
+    }),
+  ];
+
+  it("deduplicates and sorts distinct agent names case-insensitively", () => {
+    expect(collectDistinctAgents(tasks)).toEqual(["Antigravity", "codex"]);
+  });
+
+  it("filters by project, status, priority, agent, and search query", () => {
+    expect(
+      filterAndSortTasks(tasks, { projectId: "p-alpha", projectNames }).map((t) => t.id),
+    ).toEqual(["t1", "t3"]);
+
+    expect(
+      filterAndSortTasks(tasks, { status: "needs_me", projectNames }).map((t) => t.id),
+    ).toEqual(["t1", "t4"]);
+
+    expect(
+      filterAndSortTasks(tasks, { status: "Review", projectNames }).map((t) => t.id),
+    ).toEqual(["t1"]);
+
+    expect(
+      filterAndSortTasks(tasks, { priority: "none", projectNames }).map((t) => t.id),
+    ).toEqual(["t3"]);
+
+    expect(
+      filterAndSortTasks(tasks, { agent: "__any__", projectNames }).map((t) => t.id),
+    ).toEqual(["t1", "t2", "t4"]);
+
+    expect(
+      filterAndSortTasks(tasks, { agent: "__none__", projectNames }).map((t) => t.id),
+    ).toEqual(["t3"]);
+
+    expect(
+      filterAndSortTasks(tasks, { agent: "codex", projectNames }).map((t) => t.id),
+    ).toEqual(["t1", "t4"]);
+
+    expect(
+      filterAndSortTasks(tasks, { search: "macbook", projectNames }).map((t) => t.id),
+    ).toEqual(["t2"]);
+
+    expect(
+      filterAndSortTasks(tasks, { search: "alp-3", projectNames }).map((t) => t.id),
+    ).toEqual(["t3"]);
+  });
+
+  it("sorts across all supported TaskSortOption modes", () => {
+    expect(
+      filterAndSortTasks(tasks, { sort: "smart", projectNames }).map((t) => t.id),
+    ).toEqual(["t1", "t2", "t3", "t4"]);
+
+    expect(
+      filterAndSortTasks(tasks, { sort: "updated_desc", projectNames }).map((t) => t.id),
+    ).toEqual(["t1", "t2", "t3", "t4"]);
+
+    expect(
+      filterAndSortTasks(tasks, { sort: "started_desc", projectNames }).map((t) => t.id),
+    ).toEqual(["t2", "t1", "t3", "t4"]);
+
+    expect(
+      filterAndSortTasks(tasks, { sort: "started_asc", projectNames }).map((t) => t.id),
+    ).toEqual(["t1", "t2", "t4", "t3"]);
+
+    expect(
+      filterAndSortTasks(tasks, { sort: "created_desc", projectNames }).map((t) => t.id),
+    ).toEqual(["t2", "t3", "t1", "t4"]);
+
+    expect(
+      filterAndSortTasks(tasks, { sort: "created_asc", projectNames }).map((t) => t.id),
+    ).toEqual(["t4", "t1", "t3", "t2"]);
+
+    expect(
+      filterAndSortTasks(tasks, { sort: "priority_asc", projectNames }).map((t) => t.id),
+    ).toEqual(["t2", "t4", "t3", "t1"]);
+
+    expect(
+      filterAndSortTasks(tasks, { sort: "project_asc", projectNames }).map((t) => t.id),
+    ).toEqual(["t1", "t3", "t2", "t4"]);
+
+    expect(
+      filterAndSortTasks(tasks, { sort: "title_asc", projectNames }).map((t) => t.id),
+    ).toEqual(["t2", "t4", "t3", "t1"]);
+  });
+});
+
+describe("windowState persistence and sanitization", () => {
+  const primary = { x: 0, y: 0, width: 1920, height: 1080 };
+  const secondary = { x: 1920, y: 0, width: 1440, height: 900 };
+  const defaults = { width: 1120, height: 740, minWidth: 520, minHeight: 540 };
+
+  it("restores valid on-screen bounds along with maximized/fullscreen flags", () => {
+    const result = sanitizeWindowState(
+      { x: 140, y: 80, width: 1360, height: 860, isMaximized: true, isFullScreen: false },
+      defaults,
+      [primary],
+    );
+    expect(result).toEqual({
+      x: 140,
+      y: 80,
+      width: 1360,
+      height: 860,
+      isMaximized: true,
+      isFullScreen: false,
+    });
+  });
+
+  it("clamps below minWidth/minHeight and resets off-screen bounds from disconnected monitors", () => {
+    const minClamped = sanitizeWindowState(
+      { x: 100, y: 100, width: 200, height: 300 },
+      defaults,
+      [primary],
+    );
+    expect(minClamped.width).toBe(520);
+    expect(minClamped.height).toBe(540);
+    expect(minClamped.x).toBe(100);
+    expect(minClamped.y).toBe(100);
+
+    const disconnected = sanitizeWindowState(
+      { x: 2200, y: 120, width: 1280, height: 800, isMaximized: false },
+      defaults,
+      [primary],
+    );
+    expect(disconnected.x).toBeUndefined();
+    expect(disconnected.y).toBeUndefined();
+    expect(disconnected.width).toBe(1280);
+    expect(disconnected.height).toBe(800);
+  });
+
+  it("preserves secondary monitor placement when that display is connected", () => {
+    const multi = sanitizeWindowState(
+      { x: 2100, y: 100, width: 1200, height: 780 },
+      defaults,
+      [primary, secondary],
+    );
+    expect(multi).toEqual({
+      x: 2100,
+      y: 100,
+      width: 1200,
+      height: 780,
+      isMaximized: false,
+      isFullScreen: false,
+    });
+  });
+
+  it("reads, writes, and flushes window state JSON via WindowStateStore", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "yatd-winstate-test-"));
+    const stateFile = path.join(tmpRoot, "nested", "window-state.json");
+    try {
+      expect(readWindowStates(stateFile)).toEqual({});
+
+      writeWindowStates(stateFile, {
+        main: { x: 80, y: 60, width: 1280, height: 820, isMaximized: false, isFullScreen: false },
+      });
+
+      const store = new WindowStateStore(stateFile);
+      expect(store.get("main")).toEqual({
+        x: 80,
+        y: 60,
+        width: 1280,
+        height: 820,
+        isMaximized: false,
+        isFullScreen: false,
+      });
+
+      store.update("panel", { x: 1500, y: 40, width: 380, height: 560 });
+      store.flush();
+
+      const reloaded = readWindowStates(stateFile);
+      expect(reloaded.panel).toEqual({ x: 1500, y: 40, width: 380, height: 560 });
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

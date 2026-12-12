@@ -11,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, Mutex};
 use yatd_core::{
     resolve_agent_sync_scope, resolve_auth, resolve_machine_name, runtime_dir, AgentSession,
-    AgentSyncScope, ConnectionMode, FlushReport, Horizon, LocalConfig, LocalStore, NotionHttp,
+    AgentSyncScope, ConnectionMode, FlushReport, LocalConfig, LocalStore, NotionHttp,
     NotionSource, NotionTransport, NtnCli, Planner, ProjectKind, QueuedMutation, QuickAdd,
     ResolvedAuth, StoreSnapshot, SyncEngine, TaskChange, TaskDate, TaskStatus, TodoTask,
 };
@@ -31,8 +31,6 @@ pub enum RpcRequest {
         text: String,
         #[serde(default)]
         default_project_id: Option<String>,
-        #[serde(default)]
-        default_horizon: Option<Horizon>,
     },
     CreateTask {
         task: TodoTask,
@@ -698,7 +696,6 @@ async fn dispatch_request(
         RpcRequest::QuickAdd {
             text,
             default_project_id,
-            default_horizon,
         } => {
             let created = {
                 let mut guard = state.lock().await;
@@ -711,12 +708,6 @@ async fn dispatch_request(
                         error: "Task title cannot be empty".into(),
                     };
                 };
-                if let Some(Horizon::LongTerm) = default_horizon {
-                    if !text.contains("@") && !text.contains("^") && draft.horizon != Horizon::LongTerm {
-                        draft.horizon = Horizon::LongTerm;
-                        draft.date = None;
-                    }
-                }
                 if draft.project_id.is_none() {
                     draft.project_id = default_project_id
                         .filter(|id| !id.is_empty())

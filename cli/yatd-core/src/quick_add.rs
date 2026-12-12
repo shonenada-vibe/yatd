@@ -1,6 +1,6 @@
 use chrono::{DateTime, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 
-use crate::models::{Horizon, Priority, Project, ProjectKind, Repeat, TaskDate, TaskStatus, TodoTask};
+use crate::models::{Priority, Project, ProjectKind, Repeat, TaskDate, TaskStatus, TodoTask};
 
 pub struct QuickAdd;
 
@@ -13,19 +13,16 @@ impl QuickAdd {
     /// - `!h` / `!m` / `!l` (or `!1` / `!2` / `!3`): priority
     /// - `*daily` / `*weekdays`: repeat
     /// - `~`: no date (someday / unscheduled)
-    /// - `+lt` / `+long`: Long-term horizon (default is Daily)
     /// - `#g`: Global list; `#p`: Personal list; `#name`: matching project
-    /// - `>ID`: parent task ID (links a Daily task to a Long-term task)
+    /// - `>ID`: parent task ID
     /// - `?open` / `?ready` / `?started` / `?blocked` / `?review`: initial status
     pub fn parse(text: &str, today: NaiveDate, projects: &[Project]) -> Option<TodoTask> {
         let mut project_id: Option<String> = None;
         let mut words: Vec<String> = Vec::new();
         let mut date: Option<TaskDate> = Some(TaskDate::all_day_local(today));
-        let mut no_date_explicit = false;
         let mut priority: Option<Priority> = None;
         let mut repeat: Option<Repeat> = None;
         let mut planned_start: Option<DateTime<Utc>> = None;
-        let mut horizon = Horizon::Daily;
         let mut status = TaskStatus::Open;
         let mut parent_id: Option<String> = None;
 
@@ -58,14 +55,6 @@ impl QuickAdd {
                 }
             } else if token == "~" {
                 date = None;
-                no_date_explicit = true;
-                continue;
-            } else if token.eq_ignore_ascii_case("+lt") || token.eq_ignore_ascii_case("+long") || token.eq_ignore_ascii_case("+long-term") {
-                horizon = Horizon::LongTerm;
-                if !no_date_explicit && planned_start.is_none() {
-                    // Long-term tasks default to undated unless a date/time was explicitly specified.
-                    date = None;
-                }
                 continue;
             } else if let Some(rest) = token.strip_prefix('#') {
                 if !rest.is_empty() {
@@ -100,7 +89,6 @@ impl QuickAdd {
         task.repeat = repeat;
         task.planned_start = planned_start;
         task.project_id = project_id;
-        task.horizon = horizon;
         task.status = status;
         task.parent_id = parent_id;
         if status == TaskStatus::Done {

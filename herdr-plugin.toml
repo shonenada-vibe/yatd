@@ -2,7 +2,7 @@ id = "yatd"
 name = "YATD"
 version = "0.1.0"
 min_herdr_version = "0.9.0"
-description = "Cross-machine Notion task manager for Herdr: multi-project Daily & Long-term tasks, Global & Personal lists, and live-synced multi-pane TUI."
+description = "Cross-machine Notion task manager for Herdr: multi-project tasks, Global & Personal lists, and live-synced multi-pane TUI."
 platforms = ["macos", "linux", "windows"]
 
 [[build]]
@@ -21,34 +21,6 @@ title = "YATD Project"
 placement = "split"
 platforms = ["windows"]
 command = ["cli/target/release/yatd.exe", "tui", "--scope", "."]
-
-[[panes]]
-id = "daily"
-title = "YATD Daily"
-placement = "split"
-platforms = ["macos", "linux"]
-command = ["cli/target/release/yatd", "tui", "--scope", ".", "--horizon", "daily", "--compact"]
-
-[[panes]]
-id = "daily-windows"
-title = "YATD Daily"
-placement = "split"
-platforms = ["windows"]
-command = ["cli/target/release/yatd.exe", "tui", "--scope", ".", "--horizon", "daily", "--compact"]
-
-[[panes]]
-id = "long-term"
-title = "YATD Long-term"
-placement = "split"
-platforms = ["macos", "linux"]
-command = ["cli/target/release/yatd", "tui", "--scope", ".", "--horizon", "long-term", "--compact"]
-
-[[panes]]
-id = "long-term-windows"
-title = "YATD Long-term"
-placement = "split"
-platforms = ["windows"]
-command = ["cli/target/release/yatd.exe", "tui", "--scope", ".", "--horizon", "long-term", "--compact"]
 
 [[panes]]
 id = "reminders"
@@ -123,22 +95,6 @@ description = "Open full YATD multi-project board as an overlay pane"
 contexts = ["workspace", "pane"]
 platforms = ["windows"]
 command = ["cli/target/release/yatd.exe", "herdr", "panel", "--entrypoint", "board-windows", "--placement", "overlay"]
-
-[[actions]]
-id = "panel-daily-longterm"
-title = "Open Daily + Long-term Panels"
-description = "Open stacked Daily and Long-term YATD panels for this workspace"
-contexts = ["workspace", "pane"]
-platforms = ["macos", "linux"]
-command = ["cli/target/release/yatd", "herdr", "panel-pair", "--scope", "."]
-
-[[actions]]
-id = "panel-daily-longterm-windows"
-title = "Open Daily + Long-term Panels"
-description = "Open stacked Daily and Long-term YATD panels for this workspace"
-contexts = ["workspace", "pane"]
-platforms = ["windows"]
-command = ["cli/target/release/yatd.exe", "herdr", "panel-pair", "--scope", "."]
 
 [[actions]]
 id = "panel-reminders"

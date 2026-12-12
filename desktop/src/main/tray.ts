@@ -29,7 +29,7 @@ export class YatdTray {
   update(snapshot: StoreSnapshot | null): void {
     const shortcutLabel = process.platform === "darwin" ? "⌥⌘Y" : "Ctrl+Alt+Y";
     const openTasks: TodoTask[] = (snapshot?.open ?? [])
-      .filter((t) => !t.done && t.horizon === "Daily")
+      .filter((t) => !t.done)
       .slice(0, 3);
 
     const taskItems: MenuItemConstructorOptions[] = openTasks.map((t) => ({

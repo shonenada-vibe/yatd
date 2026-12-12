@@ -44,29 +44,10 @@ impl SplitDirection {
     }
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum HorizonArg {
-    All,
-    Daily,
-    LongTerm,
-}
-
-impl HorizonArg {
-    pub fn as_flag(self) -> &'static str {
-        match self {
-            HorizonArg::All => "all",
-            HorizonArg::Daily => "daily",
-            HorizonArg::LongTerm => "long-term",
-        }
-    }
-}
-
 #[derive(Subcommand, Debug)]
 pub enum HerdrCommand {
     /// Open a scoped YATD panel in Herdr (plugin pane by default, or --new-pane for raw split)
     Panel(PanelArgs),
-    /// Open stacked Daily + Long-term panels for the current project
-    PanelPair(PanelPairArgs),
     /// Compact one-line QuickAdd prompt (for Herdr overlay / popup)
     QuickCapture(QuickCaptureArgs),
     /// Print conflict-free keybindings for ~/.config/herdr/config.toml
@@ -75,7 +56,7 @@ pub enum HerdrCommand {
 
 #[derive(Args, Debug)]
 pub struct PanelArgs {
-    /// Plugin pane entrypoint in herdr-plugin.toml: project, daily, long-term, reminders, board, capture
+    /// Plugin pane entrypoint in herdr-plugin.toml: project, reminders, board, capture
     #[arg(long)]
     pub entrypoint: Option<String>,
 
@@ -91,10 +72,6 @@ pub struct PanelArgs {
     #[arg(long, default_value = ".")]
     pub scope: String,
 
-    /// Horizon filter: all, daily, or long-term
-    #[arg(long, value_enum, default_value_t = HorizonArg::All)]
-    pub horizon: HorizonArg,
-
     /// Compact rendering for narrow side splits
     #[arg(long)]
     pub compact: bool,
@@ -106,13 +83,6 @@ pub struct PanelArgs {
     /// Force spawning a fresh terminal split via `herdr pane split` + `herdr pane run`
     #[arg(long)]
     pub new_pane: bool,
-}
-
-#[derive(Args, Debug)]
-pub struct PanelPairArgs {
-    /// Scope: "." (auto-detect current git repo) or project name
-    #[arg(long, default_value = ".")]
-    pub scope: String,
 }
 
 #[derive(Args, Debug)]
@@ -139,11 +109,6 @@ pub fn render_config_template(windows: bool) -> String {
          type = \"plugin_action\"\n\
          command = \"yatd.panel-project{suffix}\"\n\
          description = \"Open YATD Project Panel\"\n\n\
-         [[keys.command]]\n\
-         key = \"prefix+shift+y\"\n\
-         type = \"plugin_action\"\n\
-         command = \"yatd.panel-daily-longterm{suffix}\"\n\
-         description = \"Open YATD Daily + Long-term Panels\"\n\n\
          [[keys.command]]\n\
          key = \"prefix+m\"\n\
          type = \"plugin_action\"\n\
@@ -176,14 +141,12 @@ fn yatd_exe() -> String {
         .unwrap_or_else(|| "yatd".to_string())
 }
 
-fn build_tui_command(scope: &str, horizon: HorizonArg, compact: bool) -> String {
+fn build_tui_command(scope: &str, compact: bool) -> String {
     let mut parts = vec![
         shell_escape(&yatd_exe()),
         "tui".to_string(),
         "--scope".to_string(),
         shell_escape(scope),
-        "--horizon".to_string(),
-        horizon.as_flag().to_string(),
     ];
     if compact {
         parts.push("--compact".to_string());
@@ -212,7 +175,6 @@ fn shell_escape(s: &str) -> String {
 pub async fn run_herdr_command(cmd: HerdrCommand) -> Result<()> {
     match cmd {
         HerdrCommand::Panel(args) => open_panel(args),
-        HerdrCommand::PanelPair(args) => open_panel_pair(args),
         HerdrCommand::QuickCapture(args) => quick_capture(args).await,
         HerdrCommand::ConfigTemplate(args) => {
             print!("{}", render_config_template(args.windows));
@@ -320,12 +282,10 @@ fn infer_entrypoint(args: &PanelArgs) -> Option<String> {
         return None;
     }
     let lower_scope = args.scope.trim().to_ascii_lowercase();
-    let ep = match (lower_scope.as_str(), args.horizon) {
-        (".", HorizonArg::All) if !args.compact => "project",
-        (".", HorizonArg::Daily) => "daily",
-        (".", HorizonArg::LongTerm) => "long-term",
-        ("global" | "personal" | "global,personal", HorizonArg::All) => "reminders",
-        ("all", HorizonArg::All) if !args.compact => "board",
+    let ep = match lower_scope.as_str() {
+        "." if !args.compact => "project",
+        "global" | "personal" | "global,personal" => "reminders",
+        "all" if !args.compact => "board",
         _ => return None,
     };
     Some(platform_entrypoint(ep))
@@ -445,7 +405,7 @@ fn open_panel(args: PanelArgs) -> Result<()> {
 
     // Fallback / --new-pane: spawn an arbitrary scoped raw Herdr split/tab running `yatd tui`.
     let cwd_dir = ctx.cwd.clone().unwrap_or_else(|| PathBuf::from("."));
-    let tui_cmd = build_tui_command(&args.scope, args.horizon, args.compact);
+    let tui_cmd = build_tui_command(&args.scope, args.compact);
     let title = args.title.unwrap_or_else(|| format!("yatd:{}", args.scope));
 
     let pane_id = match args.placement {
@@ -501,87 +461,6 @@ fn open_panel(args: PanelArgs) -> Result<()> {
     Ok(())
 }
 
-fn open_panel_pair(args: PanelPairArgs) -> Result<()> {
-    ensure_herdr_env()?;
-    let bin = herdr_bin();
-    let ctx = resolve_herdr_context(&bin);
-
-    if args.scope == "." {
-        let daily_ep = platform_entrypoint("daily");
-        let lt_ep = platform_entrypoint("long-term");
-        let daily_pane = open_plugin_pane(
-            &bin,
-            &daily_ep,
-            PanelPlacement::Split,
-            SplitDirection::Right,
-            &ctx,
-            None,
-            true,
-        )?;
-        let lt_pane = open_plugin_pane(
-            &bin,
-            &lt_ep,
-            PanelPlacement::Split,
-            SplitDirection::Down,
-            &ctx,
-            daily_pane.as_deref(),
-            false,
-        )?;
-        println!(
-            "Opened Daily ({}) + Long-term ({}) YATD panels.",
-            daily_pane.unwrap_or_else(|| "daily".into()),
-            lt_pane.unwrap_or_else(|| "long-term".into())
-        );
-        return Ok(());
-    }
-
-    let cwd_dir = ctx.cwd.clone().unwrap_or_else(|| PathBuf::from("."));
-    let mut cmd1 = Command::new(&bin);
-    cmd1.args(["pane", "split", "--direction", "right", "--cwd"])
-        .arg(&cwd_dir);
-    if let Some(ref pid) = ctx.pane_id {
-        cmd1.args(["--pane", pid]);
-    }
-    let out1 = cmd1.output().context("Splitting pane for Daily")?;
-    if !out1.status.success() {
-        return Err(anyhow!(
-            "`herdr pane split` failed: {}",
-            String::from_utf8_lossy(&out1.stderr)
-        ));
-    }
-    let daily_pane = extract_pane_id(&out1.stdout, "pane")?;
-    let _ = Command::new(&bin)
-        .args(["pane", "rename", &daily_pane, "yatd:daily"])
-        .output();
-    let daily_cmd = build_tui_command(&args.scope, HorizonArg::Daily, true);
-    let _ = Command::new(&bin)
-        .args(["pane", "run", &daily_pane, &daily_cmd])
-        .output();
-
-    let out2 = Command::new(&bin)
-        .args(["pane", "split", "--pane", &daily_pane, "--direction", "down", "--cwd"])
-        .arg(&cwd_dir)
-        .output()
-        .context("Splitting pane for Long-term")?;
-    if !out2.status.success() {
-        return Err(anyhow!(
-            "`herdr pane split` (long-term) failed: {}",
-            String::from_utf8_lossy(&out2.stderr)
-        ));
-    }
-    let lt_pane = extract_pane_id(&out2.stdout, "pane")?;
-    let _ = Command::new(&bin)
-        .args(["pane", "rename", &lt_pane, "yatd:long-term"])
-        .output();
-    let lt_cmd = build_tui_command(&args.scope, HorizonArg::LongTerm, true);
-    let _ = Command::new(&bin)
-        .args(["pane", "run", &lt_pane, &lt_cmd])
-        .output();
-
-    println!("Opened Daily ({daily_pane}) + Long-term ({lt_pane}) YATD panels.");
-    Ok(())
-}
-
 pub fn extract_pane_id(stdout: &[u8], key: &str) -> Result<String> {
     let val: Value = serde_json::from_slice(stdout)
         .with_context(|| format!("Parsing JSON from herdr: {}", String::from_utf8_lossy(stdout)))?;
@@ -612,7 +491,7 @@ async fn quick_capture(args: QuickCaptureArgs) -> Result<()> {
         _ => return Err(anyhow!("Could not load snapshot from daemon")),
     };
 
-    println!("YATD Quick Capture (tokens: @10:00  ^14:30  !h  +lt  #g  #p  >ID  ?blocked)");
+    println!("YATD Quick Capture (tokens: @10:00  ^14:30  !h  ~  #g  #p  >ID  ?blocked)");
     print!("> ");
     io::stdout().flush()?;
 

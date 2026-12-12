@@ -1,5 +1,15 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Bot, Check, CheckCircle2, Circle, Copy, ExternalLink, Trash2, X } from "lucide-react";
+import {
+  ArrowUpRight,
+  Bot,
+  Check,
+  CheckCircle2,
+  Circle,
+  Copy,
+  ExternalLink,
+  Trash2,
+  X,
+} from "lucide-react";
 
 import { MarkdownView } from "./MarkdownView";
 
@@ -12,7 +22,6 @@ import {
 } from "../lib/tasks";
 import type {
   AgentSession,
-  Horizon,
   Priority,
   SubtaskOptions,
   TaskChange,
@@ -39,16 +48,18 @@ interface TaskInspectorProps {
 }
 
 const STATUSES: TaskStatus[] = ["Open", "Ready", "Started", "Blocked", "Review", "Done"];
-const INSPECTOR_WIDTH_KEY = "yatd.inspectorWidth";
-const DEFAULT_INSPECTOR_WIDTH = 560;
-const MIN_INSPECTOR_WIDTH = 420;
-const MAX_INSPECTOR_WIDTH = 960;
+const INSPECTOR_WIDTH_PCT_KEY = "yatd.inspectorWidthPct";
+const DEFAULT_INSPECTOR_WIDTH_PCT = 80;
+const MIN_INSPECTOR_WIDTH_PX = 420;
+const MAX_INSPECTOR_WIDTH_PCT = 95;
 
-function clampInspectorWidth(width: number): number {
-  const viewportCap =
-    typeof window !== "undefined" ? Math.floor(window.innerWidth * 0.92) : MAX_INSPECTOR_WIDTH;
-  const maxWidth = Math.max(MIN_INSPECTOR_WIDTH, Math.min(MAX_INSPECTOR_WIDTH, viewportCap));
-  return Math.max(MIN_INSPECTOR_WIDTH, Math.min(maxWidth, Math.round(width)));
+function clampInspectorWidthPct(pct: number): number {
+  const minPct =
+    typeof window !== "undefined" && window.innerWidth > 0
+      ? Math.min(MAX_INSPECTOR_WIDTH_PCT, (MIN_INSPECTOR_WIDTH_PX / window.innerWidth) * 100)
+      : 35;
+  const clamped = Math.max(minPct, Math.min(MAX_INSPECTOR_WIDTH_PCT, pct));
+  return Math.round(clamped * 10) / 10;
 }
 
 export function TaskInspector({
@@ -66,7 +77,6 @@ export function TaskInspector({
   onDelete,
 }: TaskInspectorProps) {
   const [title, setTitle] = useState(task.title);
-  const [horizon, setHorizon] = useState<Horizon>(task.horizon);
   const [status, setStatus] = useState<TaskStatus>(task.status);
   const [priority, setPriority] = useState<string>(task.priority ?? "");
   const [dueDate, setDueDate] = useState<string>(formatDateInputValue(task));
@@ -86,28 +96,29 @@ export function TaskInspector({
   const [attachingAgent, setAttachingAgent] = useState(false);
   const [copiedSessionKey, setCopiedSessionKey] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [drawerWidth, setDrawerWidth] = useState<number>(() => {
+  const [drawerWidthPct, setDrawerWidthPct] = useState<number>(() => {
     try {
-      const saved = Number(window.localStorage.getItem(INSPECTOR_WIDTH_KEY));
-      if (Number.isFinite(saved) && saved >= MIN_INSPECTOR_WIDTH) {
-        return clampInspectorWidth(saved);
+      const saved = Number(window.localStorage.getItem(INSPECTOR_WIDTH_PCT_KEY));
+      if (Number.isFinite(saved) && saved > 0) {
+        return clampInspectorWidthPct(saved);
       }
     } catch {
       // Ignore storage errors
     }
-    return clampInspectorWidth(DEFAULT_INSPECTOR_WIDTH);
+    return clampInspectorWidthPct(DEFAULT_INSPECTOR_WIDTH_PCT);
   });
   const [isResizing, setIsResizing] = useState(false);
+  const drawerRef = useRef<HTMLDivElement | null>(null);
   const notesRef = useRef<HTMLTextAreaElement | null>(null);
   const backdropMouseDownRef = useRef(false);
 
   useEffect(() => {
     try {
-      window.localStorage.setItem(INSPECTOR_WIDTH_KEY, String(drawerWidth));
+      window.localStorage.setItem(INSPECTOR_WIDTH_PCT_KEY, String(drawerWidthPct));
     } catch {
       // Ignore storage errors
     }
-  }, [drawerWidth]);
+  }, [drawerWidthPct]);
 
   useLayoutEffect(() => {
     if (notesMode !== "edit") return;
@@ -115,18 +126,21 @@ export function TaskInspector({
     if (!el) return;
     el.style.height = "auto";
     el.style.height = `${Math.max(el.scrollHeight + 2, 140)}px`;
-  }, [notes, drawerWidth, task.id, notesMode]);
+  }, [notes, drawerWidthPct, task.id, notesMode]);
 
   const handleResizeStart = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
     const startX = e.clientX;
-    const startWidth = drawerWidth;
+    const viewportWidth = window.innerWidth || 1;
+    const startWidthPx =
+      drawerRef.current?.getBoundingClientRect().width ?? (viewportWidth * drawerWidthPct) / 100;
     setIsResizing(true);
 
     const onMouseMove = (moveEvent: MouseEvent) => {
       const delta = startX - moveEvent.clientX;
-      setDrawerWidth(clampInspectorWidth(startWidth + delta));
+      const nextPct = ((startWidthPx + delta) / (window.innerWidth || viewportWidth)) * 100;
+      setDrawerWidthPct(clampInspectorWidthPct(nextPct));
     };
 
     const onMouseUp = () => {
@@ -141,7 +155,6 @@ export function TaskInspector({
 
   useEffect(() => {
     setTitle(task.title);
-    setHorizon(task.horizon);
     setStatus(task.status);
     setPriority(task.priority ?? "");
     setDueDate(formatDateInputValue(task));
@@ -171,6 +184,11 @@ export function TaskInspector({
         (!task.projectId || !c.projectId || c.projectId === task.projectId),
     );
   }, [allTasks, task.id, task.projectId]);
+
+  const selectedParentTask = useMemo(
+    () => (parentId ? allTasks.find((t) => t.id === parentId) ?? null : null),
+    [allTasks, parentId],
+  );
 
   const subtasks = useMemo(
     () => allTasks.filter((t) => t.parentId === task.id),
@@ -231,9 +249,6 @@ export function TaskInspector({
       const changes: TaskChange[] = [];
       if (title.trim() && title.trim() !== task.title) {
         changes.push({ type: "title", value: title.trim() });
-      }
-      if (horizon !== task.horizon) {
-        changes.push({ type: "horizon", value: horizon });
       }
       if (status !== task.status) {
         changes.push({ type: "status", value: status });
@@ -298,17 +313,18 @@ export function TaskInspector({
       }}
     >
       <div
+        ref={drawerRef}
         className="inspector-drawer"
-        style={{ width: drawerWidth }}
+        style={{ width: `${drawerWidthPct}%` }}
         onClick={(e) => e.stopPropagation()}
       >
         <div
           className={`inspector-resize-handle ${isResizing ? "dragging" : ""}`}
-          title="Drag to resize sidebar (double-click to reset)"
+          title="Drag to resize sidebar (double-click to reset to 80%)"
           onMouseDown={handleResizeStart}
           onDoubleClick={(e) => {
             e.stopPropagation();
-            setDrawerWidth(clampInspectorWidth(DEFAULT_INSPECTOR_WIDTH));
+            setDrawerWidthPct(clampInspectorWidthPct(DEFAULT_INSPECTOR_WIDTH_PCT));
           }}
         />
 
@@ -343,18 +359,6 @@ export function TaskInspector({
 
           <div className="field-row">
             <div className="field-group">
-              <label className="field-label">Horizon</label>
-              <select
-                className="input"
-                value={horizon}
-                onChange={(e) => setHorizon(e.target.value as Horizon)}
-              >
-                <option value="Daily">Daily (1-day)</option>
-                <option value="Long-term">Long-term</option>
-              </select>
-            </div>
-
-            <div className="field-group">
               <label className="field-label">Status</label>
               <select
                 className="input"
@@ -368,9 +372,7 @@ export function TaskInspector({
                 ))}
               </select>
             </div>
-          </div>
 
-          <div className="field-row">
             <div className="field-group">
               <label className="field-label">Priority</label>
               <select
@@ -384,7 +386,9 @@ export function TaskInspector({
                 <option value="Low">Low</option>
               </select>
             </div>
+          </div>
 
+          <div className="field-row">
             <div className="field-group">
               <label className="field-label">Due Date</label>
               <input
@@ -394,9 +398,7 @@ export function TaskInspector({
                 onChange={(e) => setDueDate(e.target.value)}
               />
             </div>
-          </div>
 
-          <div className="field-row">
             <div className="field-group">
               <label className="field-label">Plan Start Time</label>
               <input
@@ -406,21 +408,40 @@ export function TaskInspector({
                 onChange={(e) => setPlannedTime(e.target.value)}
               />
             </div>
+          </div>
 
-            <div className="field-group">
-              <label className="field-label">Parent Task</label>
+          <div className="field-group">
+            <label className="field-label">Parent Task</label>
+            <div className="parent-select-row">
               <select
                 className="input"
                 value={parentId}
                 onChange={(e) => setParentId(e.target.value)}
               >
                 <option value="">None</option>
+                {selectedParentTask &&
+                  !parentCandidates.some((c) => c.id === selectedParentTask.id) && (
+                    <option value={selectedParentTask.id}>
+                      {displayTaskId(selectedParentTask)} · {selectedParentTask.title}
+                    </option>
+                  )}
                 {parentCandidates.map((c) => (
                   <option key={c.id} value={c.id}>
                     {displayTaskId(c)} · {c.title}
                   </option>
                 ))}
               </select>
+              {selectedParentTask && (
+                <button
+                  type="button"
+                  className="btn parent-jump-btn"
+                  title={`Jump to parent task: ${displayTaskId(selectedParentTask)} · ${selectedParentTask.title}`}
+                  onClick={() => onSelectTask(selectedParentTask.id)}
+                >
+                  <ArrowUpRight size={14} />
+                  <span>Jump</span>
+                </button>
+              )}
             </div>
           </div>
 

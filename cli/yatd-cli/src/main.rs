@@ -37,9 +37,9 @@ enum Command {
     Tui(TuiArgs),
     /// List tasks (auto-scoped by git repo, or Global/Personal outside git)
     Ls(LsArgs),
-    /// Quick-add a task (supports @10:00, ^14:30, !h, +lt, #g, #p, >ID, ?status)
+    /// Quick-add a task (supports @10:00, ^14:30, !h, ~, #g, #p, >ID, ?status)
     Add(AddArgs),
-    /// Create a subtask (1-day slice) under any parent task
+    /// Create a subtask under any parent task
     #[command(visible_aliases = ["sub", "subtask"])]
     Slice(SliceArgs),
     /// Update task status (open, ready, started, blocked, review, done)
@@ -49,7 +49,7 @@ enum Command {
     /// Show full details of a single task
     #[command(visible_alias = "get")]
     Show(ShowArgs),
-    /// Edit task fields (title, status, priority, horizon, due date, notes, parent)
+    /// Edit task fields (title, status, priority, due date, notes, parent)
     Edit(EditArgs),
     /// Mark a task as Done
     Done(TaskIdArgs),
@@ -112,7 +112,6 @@ async fn main() -> Result<()> {
         Command::Tui(TuiArgs {
             project: None,
             scope: "all".to_string(),
-            horizon: herdr::HorizonArg::All,
             compact: false,
             needs_me: false,
             no_daemon: false,
@@ -299,7 +298,7 @@ mod tests {
                 .and_then(|k| k.get("command"))
                 .and_then(|c| c.as_array())
                 .expect("keys.command array");
-            assert_eq!(commands.len(), 5);
+            assert_eq!(commands.len(), 4);
             for entry in commands {
                 let cmd = entry.get("command").and_then(|v| v.as_str()).expect("command");
                 let action_id = cmd.strip_prefix("yatd.").expect("yatd. prefix");
@@ -401,9 +400,8 @@ mod tests {
         let qa_req = format!(
             "{}\n",
             serde_json::to_string(&RpcRequest::QuickAdd {
-                text: "Ship Electron GUI !h +lt".into(),
+                text: "Ship Electron GUI !h ~".into(),
                 default_project_id: None,
-                default_horizon: None,
             })
             .unwrap()
         );
@@ -418,7 +416,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(t.title, "Ship Electron GUI");
-                assert_eq!(t.horizon, yatd_core::Horizon::LongTerm);
+                assert!(t.date.is_none());
                 assert_eq!(s.open.len(), 1);
                 t.id
             }
@@ -939,7 +937,6 @@ mod tests {
 
         let mut parent = yatd_core::TodoTask::new_draft("Large requirement");
         parent.project_id = Some("ds-1".into());
-        parent.horizon = yatd_core::Horizon::Daily;
         let parent_id = match send_rpc(&mut cw1, &mut lines1, &RpcRequest::CreateTask { task: parent }).await {
             RpcMessage::Ok { task: Some(t), .. } => t.id,
             other => panic!("unexpected parent create: {other:?}"),

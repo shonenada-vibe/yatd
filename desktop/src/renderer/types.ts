@@ -1,6 +1,5 @@
 export type Priority = "High" | "Medium" | "Low";
 export type Repeat = "Daily" | "Weekdays";
-export type Horizon = "Daily" | "Long-term";
 export type TaskStatus = "Open" | "Ready" | "Started" | "Blocked" | "Review" | "Done";
 export type ProjectKind = "project" | "global" | "personal";
 
@@ -32,7 +31,6 @@ export interface TodoTask {
   lastEditedTime?: string | null;
   url?: string | null;
   projectId?: string | null;
-  horizon: Horizon;
   status: TaskStatus;
   parentId?: string | null;
   notes?: string | null;
@@ -85,7 +83,6 @@ export type TaskChange =
   | { type: "startedAt"; value: string | null }
   | { type: "finishedAt"; value: string | null }
   | { type: "plannedStart"; value: string | null }
-  | { type: "horizon"; value: Horizon }
   | { type: "status"; value: TaskStatus }
   | { type: "parentId"; value: string | null }
   | { type: "notes"; value: string | null }
@@ -113,7 +110,6 @@ export interface DaemonConfig {
 export interface QuickAddPayload {
   text: string;
   defaultProjectId?: string | null;
-  defaultHorizon?: Horizon | null;
 }
 
 export interface SubtaskOptions {

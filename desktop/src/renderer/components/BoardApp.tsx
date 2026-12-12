@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  ArrowUpDown,
   CalendarClock,
   ChevronDown,
   ChevronRight,
@@ -11,6 +12,7 @@ import {
   PanelLeftOpen,
   Plus,
   RefreshCw,
+  Search,
   Settings,
   Sun,
   X,
@@ -19,13 +21,17 @@ import {
 import { useYatdStore } from "../hooks/useYatdStore";
 import {
   buildChildMap,
+  collectDistinctAgents,
   computeChildProgress,
+  filterAndSortTasks,
   formatShortTime,
-  getOverdueDailyTasks,
+  getOverdueTasks,
   getRootTasksForList,
   getTimelineTasks,
-  rankDailyTasks,
-  rankLongTermTasks,
+  PriorityFilter,
+  rankTasks,
+  TaskSortOption,
+  TaskStatusFilter,
 } from "../lib/tasks";
 import type { Project, TaskStatus, TodoTask } from "../types";
 import { SettingsModal } from "./SettingsModal";
@@ -39,15 +45,67 @@ type SidebarView =
   | { kind: "schedule" }
   | { kind: "project"; projectId: string };
 
-type DailyFilter = "all" | "needs_me" | "started";
-
 const SIDEBAR_STORAGE_KEY = "yatd.sidebarHidden";
 const DONE_TODAY_STORAGE_KEY = "yatd.doneTodayCollapsed";
+const DAILY_SORT_STORAGE_KEY = "yatd.dailySort";
+const ACTIVE_VIEW_STORAGE_KEY = "yatd.activeView";
+
+function loadSavedView(): SidebarView {
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_VIEW_STORAGE_KEY);
+    if (!raw) return { kind: "today" };
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return { kind: "today" };
+    const candidate = parsed as Partial<SidebarView> & { projectId?: unknown };
+    if (
+      candidate.kind === "today" ||
+      candidate.kind === "global" ||
+      candidate.kind === "personal" ||
+      candidate.kind === "schedule"
+    ) {
+      return { kind: candidate.kind };
+    }
+    if (
+      candidate.kind === "project" &&
+      typeof candidate.projectId === "string" &&
+      candidate.projectId.length > 0
+    ) {
+      return { kind: "project", projectId: candidate.projectId };
+    }
+  } catch {
+    // Ignore storage failures
+  }
+  return { kind: "today" };
+}
+
+const VALID_SORTS: TaskSortOption[] = [
+  "smart",
+  "updated_desc",
+  "started_desc",
+  "started_asc",
+  "created_desc",
+  "created_asc",
+  "priority_asc",
+  "project_asc",
+  "title_asc",
+];
 
 export function BoardApp() {
   const store = useYatdStore();
-  const [view, setView] = useState<SidebarView>({ kind: "today" });
-  const [filter, setFilter] = useState<DailyFilter>("all");
+  const [view, setView] = useState<SidebarView>(loadSavedView);
+  const [filter, setFilter] = useState<TaskStatusFilter>("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [projectFilter, setProjectFilter] = useState<string>("all");
+  const [priorityFilter, setPriorityFilter] = useState<PriorityFilter>("all");
+  const [agentFilter, setAgentFilter] = useState<string>("all");
+  const [sortBy, setSortBy] = useState<TaskSortOption>(() => {
+    try {
+      const saved = window.localStorage.getItem(DAILY_SORT_STORAGE_KEY) as TaskSortOption | null;
+      return saved && VALID_SORTS.includes(saved) ? saved : "smart";
+    } catch {
+      return "smart";
+    }
+  });
   const [sidebarHidden, setSidebarHidden] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "1";
@@ -62,8 +120,7 @@ export function BoardApp() {
       return false;
     }
   });
-  const [dailyInput, setDailyInput] = useState("");
-  const [ltInput, setLtInput] = useState("");
+  const [taskInput, setTaskInput] = useState("");
   const [subtaskParentId, setSubtaskParentId] = useState<string | null>(null);
   const [subtaskInput, setSubtaskInput] = useState("");
   const [subtaskForReview, setSubtaskForReview] = useState(false);
@@ -90,6 +147,28 @@ export function BoardApp() {
   }, [doneTodayCollapsed]);
 
   useEffect(() => {
+    try {
+      window.localStorage.setItem(DAILY_SORT_STORAGE_KEY, sortBy);
+    } catch {
+      // Ignore storage failures
+    }
+  }, [sortBy]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(ACTIVE_VIEW_STORAGE_KEY, JSON.stringify(view));
+    } catch {
+      // Ignore storage failures
+    }
+  }, [view]);
+
+  useEffect(() => {
+    if (view.kind !== "today") {
+      setProjectFilter("all");
+    }
+  }, [view.kind]);
+
+  useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === "\\") {
         e.preventDefault();
@@ -113,6 +192,12 @@ export function BoardApp() {
     return map;
   }, [projects]);
 
+  useEffect(() => {
+    if (view.kind === "project" && projects.length > 0 && !projectMap.has(view.projectId)) {
+      setView({ kind: "today" });
+    }
+  }, [view, projects.length, projectMap]);
+
   const globalProject = projects.find((p) => p.kind === "global");
   const personalProject = projects.find((p) => p.kind === "personal");
   const regularProjects = projects.filter((p) => p.kind !== "global" && p.kind !== "personal");
@@ -126,16 +211,15 @@ export function BoardApp() {
   }, [allTasks]);
 
   const now = new Date();
-  const allDaily = useMemo(() => rankDailyTasks(openTasks, now, dayStartHour), [openTasks, dayStartHour]);
-  const overdueDaily = useMemo(
-    () => getOverdueDailyTasks(openTasks, now, dayStartHour),
+  const allRanked = useMemo(() => rankTasks(openTasks, now, dayStartHour), [openTasks, dayStartHour]);
+  const overdueTasks = useMemo(
+    () => getOverdueTasks(openTasks, now, dayStartHour),
     [openTasks, dayStartHour],
   );
   const timelineTasks = useMemo(
     () => getTimelineTasks(allTasks, now, dayStartHour),
     [allTasks, dayStartHour],
   );
-  const allLongTerm = useMemo(() => rankLongTermTasks(openTasks), [openTasks]);
 
   const activeProject =
     view.kind === "project"
@@ -146,18 +230,14 @@ export function BoardApp() {
           ? personalProject
           : undefined;
 
-  const filterDaily = (list: TodoTask[]) => {
-    if (filter === "needs_me") {
-      return list.filter((t) => t.status === "Blocked" || t.status === "Review");
-    }
-    if (filter === "started") {
-      return list.filter((t) => t.status === "Started");
-    }
-    return list;
-  };
+  const projectNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of projects) map.set(p.dataSourceID, p.name);
+    return map;
+  }, [projects]);
 
-  const scopedDaily = useMemo(() => {
-    let base = allDaily;
+  const baseScopedTasks = useMemo(() => {
+    let base = allRanked;
     if (view.kind === "project") {
       base = base.filter((t) => t.projectId === view.projectId);
     } else if (view.kind === "global") {
@@ -165,8 +245,69 @@ export function BoardApp() {
     } else if (view.kind === "personal") {
       base = base.filter((t) => t.projectId === personalProject?.dataSourceID);
     }
-    return filterDaily(base);
-  }, [allDaily, view, globalProject, personalProject, filter]);
+    return base;
+  }, [allRanked, view, globalProject, personalProject]);
+
+  const availableProjects = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of baseScopedTasks) {
+      if (!t.projectId) continue;
+      counts.set(t.projectId, (counts.get(t.projectId) ?? 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .map(([id, count]) => ({
+        id,
+        name: projectNameMap.get(id) ?? "Unknown",
+        count,
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+  }, [baseScopedTasks, projectNameMap]);
+
+  const availableAgents = useMemo(() => collectDistinctAgents(baseScopedTasks), [baseScopedTasks]);
+
+  const scopedTasks = useMemo(
+    () =>
+      filterAndSortTasks(baseScopedTasks, {
+        search: searchQuery,
+        projectId: view.kind === "today" ? projectFilter : "all",
+        status: filter,
+        priority: priorityFilter,
+        agent: agentFilter,
+        sort: sortBy,
+        projectNames: projectNameMap,
+      }),
+    [
+      baseScopedTasks,
+      searchQuery,
+      view.kind,
+      projectFilter,
+      filter,
+      priorityFilter,
+      agentFilter,
+      sortBy,
+      projectNameMap,
+    ],
+  );
+
+  const hasActiveFilters =
+    searchQuery.trim().length > 0 ||
+    (view.kind === "today" && projectFilter !== "all") ||
+    filter !== "all" ||
+    priorityFilter !== "all" ||
+    agentFilter !== "all";
+
+  const hasActiveControls = hasActiveFilters || sortBy !== "smart";
+
+  const resetFilters = (includeSort = true) => {
+    setSearchQuery("");
+    setProjectFilter("all");
+    setFilter("all");
+    setPriorityFilter("all");
+    setAgentFilter("all");
+    if (includeSort) {
+      setSortBy("smart");
+    }
+  };
 
   const scopedDoneToday = useMemo(() => {
     if (view.kind === "project") return doneToday.filter((t) => t.projectId === view.projectId);
@@ -177,21 +318,14 @@ export function BoardApp() {
     return doneToday;
   }, [doneToday, view, globalProject, personalProject]);
 
-  const scopedLongTerm = useMemo(() => {
-    if (view.kind === "project") {
-      return allLongTerm.filter((t) => t.projectId === view.projectId);
-    }
-    return allLongTerm;
-  }, [allLongTerm, view]);
-
   const scopedOverdue = useMemo(() => {
-    if (view.kind === "project") return overdueDaily.filter((t) => t.projectId === view.projectId);
+    if (view.kind === "project") return overdueTasks.filter((t) => t.projectId === view.projectId);
     if (view.kind === "global")
-      return overdueDaily.filter((t) => t.projectId === globalProject?.dataSourceID);
+      return overdueTasks.filter((t) => t.projectId === globalProject?.dataSourceID);
     if (view.kind === "personal")
-      return overdueDaily.filter((t) => t.projectId === personalProject?.dataSourceID);
-    return overdueDaily;
-  }, [overdueDaily, view, globalProject, personalProject]);
+      return overdueTasks.filter((t) => t.projectId === personalProject?.dataSourceID);
+    return overdueTasks;
+  }, [overdueTasks, view, globalProject, personalProject]);
 
   const selectedTask = allTasks.find((t) => t.id === selectedTaskId) ?? null;
 
@@ -206,27 +340,14 @@ export function BoardApp() {
             ? "Schedule"
             : activeProject?.name ?? "Project";
 
-  const handleDailyAdd = async (e: React.FormEvent) => {
+  const handleTaskAdd = async (e: React.FormEvent) => {
     e.preventDefault();
-    const text = dailyInput.trim();
+    const text = taskInput.trim();
     if (!text) return;
-    setDailyInput("");
+    setTaskInput("");
     await store.quickAdd({
       text,
       defaultProjectId: activeProject?.dataSourceID ?? null,
-      defaultHorizon: "Daily",
-    });
-  };
-
-  const handleLongTermAdd = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const text = ltInput.trim();
-    if (!text) return;
-    setLtInput("");
-    await store.quickAdd({
-      text,
-      defaultProjectId: activeProject?.dataSourceID ?? null,
-      defaultHorizon: "Long-term",
     });
   };
 
@@ -403,6 +524,123 @@ export function BoardApp() {
     );
   };
 
+  const renderFilterSortBar = (showProjectFilter: boolean) => (
+    <div className="list-toolbar">
+      <div className="toolbar-search">
+        <Search size={13} className="toolbar-search-icon" />
+        <input
+          className="toolbar-search-input"
+          placeholder="Filter by title, ID, notes, agent…"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+        />
+        {searchQuery && (
+          <button
+            type="button"
+            className="toolbar-search-clear"
+            aria-label="Clear search"
+            onClick={() => setSearchQuery("")}
+          >
+            <X size={12} />
+          </button>
+        )}
+      </div>
+
+      {showProjectFilter && (
+        <select
+          className={`toolbar-select ${projectFilter !== "all" ? "active" : ""}`}
+          aria-label="Filter by project"
+          value={projectFilter}
+          onChange={(e) => setProjectFilter(e.target.value)}
+        >
+          <option value="all">All Projects</option>
+          {availableProjects.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name} ({p.count})
+            </option>
+          ))}
+        </select>
+      )}
+
+      <select
+        className={`toolbar-select ${filter !== "all" ? "active" : ""}`}
+        aria-label="Filter by status"
+        value={filter}
+        onChange={(e) => setFilter(e.target.value as TaskStatusFilter)}
+      >
+        <option value="all">All Statuses</option>
+        <option value="needs_me">Needs Me</option>
+        <option value="Review">Review</option>
+        <option value="Blocked">Blocked</option>
+        <option value="Started">Started</option>
+        <option value="Ready">Ready</option>
+        <option value="Open">Open</option>
+      </select>
+
+      <select
+        className={`toolbar-select ${priorityFilter !== "all" ? "active" : ""}`}
+        aria-label="Filter by priority"
+        value={priorityFilter}
+        onChange={(e) => setPriorityFilter(e.target.value as PriorityFilter)}
+      >
+        <option value="all">All Priorities</option>
+        <option value="High">High</option>
+        <option value="Medium">Medium</option>
+        <option value="Low">Low</option>
+        <option value="none">No Priority</option>
+      </select>
+
+      {availableAgents.length > 0 && (
+        <select
+          className={`toolbar-select ${agentFilter !== "all" ? "active" : ""}`}
+          aria-label="Filter by agent"
+          value={agentFilter}
+          onChange={(e) => setAgentFilter(e.target.value)}
+        >
+          <option value="all">All Agents</option>
+          <option value="__any__">Has Agent</option>
+          <option value="__none__">No Agent</option>
+          {availableAgents.map((agent) => (
+            <option key={agent} value={agent}>
+              {agent}
+            </option>
+          ))}
+        </select>
+      )}
+
+      <div className="toolbar-sort">
+        <ArrowUpDown size={13} className="toolbar-sort-icon" />
+        <select
+          className={`toolbar-select ${sortBy !== "smart" ? "active" : ""}`}
+          aria-label="Sort tasks"
+          value={sortBy}
+          onChange={(e) => setSortBy(e.target.value as TaskSortOption)}
+        >
+          <option value="smart">Smart (Default)</option>
+          <option value="updated_desc">Recent Activity</option>
+          <option value="started_desc">Started (Newest)</option>
+          <option value="started_asc">Started (Oldest)</option>
+          <option value="created_desc">Created (Newest)</option>
+          <option value="created_asc">Created (Oldest)</option>
+          <option value="priority_asc">Priority</option>
+          <option value="project_asc">Project</option>
+          <option value="title_asc">Title (A–Z)</option>
+        </select>
+      </div>
+
+      {hasActiveControls && (
+        <button
+          type="button"
+          className="btn toolbar-reset"
+          title="Reset all filters and sort"
+          onClick={() => resetFilters(true)}
+        >
+          Reset
+        </button>
+      )}
+    </div>
+  );
+
   const sidebarShortcut = store.platform === "darwin" ? "⌘\\" : "Ctrl+\\";
 
   return (
@@ -420,7 +658,7 @@ export function BoardApp() {
             <span className="nav-item-left">
               <Sun size={15} /> <span>Today</span>
             </span>
-            <span className="badge-count">{allDaily.length}</span>
+            <span className="badge-count">{allRanked.length}</span>
           </button>
 
           <button
@@ -497,12 +735,7 @@ export function BoardApp() {
 
         <div className="projects-scroll nav-section">
           {regularProjects.map((p) => {
-            const pDaily = openTasks.filter(
-              (t) => t.projectId === p.dataSourceID && t.horizon === "Daily",
-            ).length;
-            const pLt = openTasks.filter(
-              (t) => t.projectId === p.dataSourceID && t.horizon === "Long-term",
-            ).length;
+            const pCount = openTasks.filter((t) => t.projectId === p.dataSourceID).length;
             const active = view.kind === "project" && view.projectId === p.dataSourceID;
             return (
               <button
@@ -515,9 +748,7 @@ export function BoardApp() {
                   <FolderKanban size={15} />
                   <span>{p.name}</span>
                 </span>
-                <span className="badge-count">
-                  {pDaily}/{pLt}
-                </span>
+                <span className="badge-count">{pCount}</span>
               </button>
             );
           })}
@@ -592,7 +823,7 @@ export function BoardApp() {
                   [
                     ["all", "All"],
                     ["needs_me", "Needs Me"],
-                    ["started", "Started"],
+                    ["Started", "Started"],
                   ] as const
                 ).map(([key, label]) => (
                   <button
@@ -673,7 +904,7 @@ export function BoardApp() {
           {view.kind !== "schedule" && scopedOverdue.length > 0 && (
             <div className="banner warn">
               <div className="banner-head">
-                <span>Morning Triage · {scopedOverdue.length} unfinished daily task(s)</span>
+                <span>Morning Triage · {scopedOverdue.length} overdue task(s)</span>
                 <button
                   type="button"
                   className="btn"
@@ -700,13 +931,10 @@ export function BoardApp() {
                         type="button"
                         className="btn"
                         onClick={() =>
-                          void store.updateTask(t.id, [
-                            { type: "horizon", value: "Long-term" },
-                            { type: "date", value: null },
-                          ])
+                          void store.updateTask(t.id, [{ type: "date", value: null }])
                         }
                       >
-                        → Long-term
+                        Clear date
                       </button>
                     </div>
                   </div>
@@ -732,78 +960,24 @@ export function BoardApp() {
                 </div>
               )}
             </div>
-          ) : view.kind === "project" ? (
-            <div className="split-grid">
-              <section className="column-card">
-                <div className="column-head">
-                  <h2>Daily (1-day tasks)</h2>
-                  <span className="badge-count">{scopedDaily.length}</span>
-                </div>
-
-                <form className="quick-add-form" onSubmit={(e) => void handleDailyAdd(e)}>
-                  <input
-                    className="input"
-                    placeholder="Add daily task… (@10:00 ^14:30 !h ?ready)"
-                    value={dailyInput}
-                    onChange={(e) => setDailyInput(e.target.value)}
-                  />
-                  <button type="submit" className="btn btn-primary">
-                    Add
-                  </button>
-                </form>
-
-                {scopedDaily.length === 0 ? (
-                  <div className="empty-state">No open daily tasks for this project.</div>
-                ) : (
-                  <div className="task-list">
-                    {renderTaskTree(scopedDaily, false)}
-                  </div>
-                )}
-
-                {renderDoneTodaySection(false)}
-              </section>
-
-              <section className="column-card">
-                <div className="column-head">
-                  <h2>Long-term Milestones</h2>
-                  <span className="badge-count">{scopedLongTerm.length}</span>
-                </div>
-
-                <form className="quick-add-form" onSubmit={(e) => void handleLongTermAdd(e)}>
-                  <input
-                    className="input"
-                    placeholder="Add long-term task… (!h ?started)"
-                    value={ltInput}
-                    onChange={(e) => setLtInput(e.target.value)}
-                  />
-                  <button type="submit" className="btn">
-                    Add
-                  </button>
-                </form>
-
-                {scopedLongTerm.length === 0 ? (
-                  <div className="empty-state">
-                    No long-term goals yet. Add one above or add subtasks directly under any goal.
-                  </div>
-                ) : (
-                  <div className="task-list">
-                    {renderTaskTree(scopedLongTerm, false)}
-                  </div>
-                )}
-              </section>
-            </div>
           ) : (
             <section className="column-card">
               <div className="column-head">
                 <h2>
                   {view.kind === "today"
                     ? "Today Across Active Projects"
-                    : `${viewTitle} Reminders`}
+                    : view.kind === "project"
+                      ? activeProject?.name ?? "Project Tasks"
+                      : `${viewTitle} Reminders`}
                 </h2>
-                <span className="badge-count">{scopedDaily.length}</span>
+                <span className="badge-count">
+                  {hasActiveFilters
+                    ? `${scopedTasks.length} / ${baseScopedTasks.length}`
+                    : scopedTasks.length}
+                </span>
               </div>
 
-              <form className="quick-add-form" onSubmit={(e) => void handleDailyAdd(e)}>
+              <form className="quick-add-form" onSubmit={(e) => void handleTaskAdd(e)}>
                 <input
                   className="input"
                   placeholder={
@@ -811,21 +985,44 @@ export function BoardApp() {
                       ? "Add Global reminder… (!h ^16:00)"
                       : view.kind === "personal"
                         ? "Add Personal reminder… (!m)"
-                        : "Quick add (@10:00 !h +lt #g #p #project)…"
+                        : view.kind === "project"
+                          ? "Add task… (@10:00 ^14:30 !h ~ ?ready)"
+                          : "Quick add (@10:00 !h ~ #g #p #project)…"
                   }
-                  value={dailyInput}
-                  onChange={(e) => setDailyInput(e.target.value)}
+                  value={taskInput}
+                  onChange={(e) => setTaskInput(e.target.value)}
                 />
                 <button type="submit" className="btn btn-primary">
                   Add
                 </button>
               </form>
 
-              {scopedDaily.length === 0 ? (
-                <div className="empty-state">All clear here!</div>
+              {renderFilterSortBar(view.kind === "today")}
+
+              {scopedTasks.length === 0 ? (
+                baseScopedTasks.length > 0 && hasActiveFilters ? (
+                  <div className="empty-state">
+                    <div>No tasks match the current filters.</div>
+                    <div className="empty-state-actions">
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => resetFilters(false)}
+                      >
+                        Reset filters
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="empty-state">
+                    {view.kind === "project"
+                      ? "No open tasks for this project."
+                      : "All clear here!"}
+                  </div>
+                )
               ) : (
                 <div className="task-list">
-                  {renderTaskTree(scopedDaily, view.kind === "today")}
+                  {renderTaskTree(scopedTasks, view.kind === "today")}
                 </div>
               )}
 

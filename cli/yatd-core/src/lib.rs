@@ -14,9 +14,8 @@ pub use config::{
 };
 pub use git::{detect_repo, match_project_for_repo, normalize_remote, RepoContext};
 pub use models::{
-    AgentSession, DiscoveredDatabase, Horizon, Priority, Project, ProjectKind, Repeat,
-    ScheduleRule, Schema, SharedSettings, SourceConfig, SourceMetadata, TaskChange, TaskDate,
-    TaskStatus, TodoTask,
+    AgentSession, DiscoveredDatabase, Priority, Project, ProjectKind, Repeat, ScheduleRule, Schema,
+    SharedSettings, SourceConfig, SourceMetadata, TaskChange, TaskDate, TaskStatus, TodoTask,
 };
 pub use notion::{NotionHttp, NotionSettingsDocument, NotionSource, NotionTransport, NtnCli};
 pub use planner::{active_project_ids, Bucket, Planner};
@@ -43,7 +42,6 @@ mod tests {
 
         assert_eq!(page.tasks[0].title, "Read 20 pages");
         assert_eq!(page.tasks[0].repeat, Some(Repeat::Daily));
-        assert_eq!(page.tasks[0].horizon, Horizon::Daily);
         assert!(!page.tasks[0].done);
 
         assert_eq!(page.tasks[1].title, "Overdue thing");
@@ -103,7 +101,7 @@ mod tests {
     }
 
     #[test]
-    fn planner_daily_long_term_and_progress() {
+    fn planner_ranking_and_progress() {
         let planner = Planner::new(4);
         let today = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
         let now = Local
@@ -125,10 +123,9 @@ mod tests {
         overdue.id = "t3".into();
         overdue.date = Some(TaskDate::all_day_local(today - chrono::Duration::days(1)));
 
-        let mut lt = TodoTask::new_draft("Ship v2");
-        lt.id = "lt1".into();
-        lt.horizon = Horizon::LongTerm;
-        lt.status = TaskStatus::Started;
+        let mut parent = TodoTask::new_draft("Ship v2");
+        parent.id = "lt1".into();
+        parent.status = TaskStatus::Started;
 
         let mut slice_done = TodoTask::new_draft("Done slice");
         slice_done.id = "s1".into();
@@ -141,16 +138,20 @@ mod tests {
         slice_open.parent_id = Some("lt1".into());
         slice_open.date = Some(TaskDate::all_day_local(today));
 
-        let all = vec![today_high, overdue, blocked, lt, slice_done, slice_open];
-        let daily = planner.ranked_daily(&all, now);
-        assert_eq!(daily[0].id, "t1"); // NeedsAttention first
-        assert_eq!(daily[1].id, "t3"); // Overdue before Today
-        assert_eq!(daily[2].id, "t2"); // High priority Today before unprioritized Today
-        assert_eq!(daily[3].id, "s2");
+        let mut upcoming = TodoTask::new_draft("Next week task");
+        upcoming.id = "u1".into();
+        upcoming.date = Some(TaskDate::all_day_local(today + chrono::Duration::days(5)));
 
-        let long_terms = planner.ranked_long_term(&all);
-        assert_eq!(long_terms.len(), 1);
-        assert_eq!(long_terms[0].id, "lt1");
+        let all = vec![today_high, overdue, blocked, parent, slice_done, slice_open, upcoming];
+        let ranked = planner.ranked(&all, now);
+        assert_eq!(ranked.len(), 6);
+        assert_eq!(ranked[0].id, "t1"); // NeedsAttention first
+        assert_eq!(ranked[1].id, "lt1"); // InProgress next
+        assert_eq!(ranked[2].id, "t3"); // Overdue before Today
+        assert_eq!(ranked[3].id, "t2"); // High priority Today before unprioritized Today
+        assert_eq!(ranked[4].id, "s2"); // Today
+        assert_eq!(ranked[5].id, "u1"); // Upcoming last
+        assert_eq!(planner.bucket(&all[6], now), Some(Bucket::Upcoming));
 
         let progress = planner.child_progress(&all);
         assert_eq!(progress.get("lt1"), Some(&(1, 2)));
@@ -174,9 +175,8 @@ mod tests {
         assert_eq!(t1.project_id.as_deref(), Some("ds-y"));
         assert!(t1.date.unwrap().has_time);
 
-        let t2 = QuickAdd::parse("Build sync daemon +lt >YATD-12 ?blocked #yatd", today, &projects).unwrap();
+        let t2 = QuickAdd::parse("Build sync daemon ~ >YATD-12 ?blocked #yatd", today, &projects).unwrap();
         assert_eq!(t2.title, "Build sync daemon");
-        assert_eq!(t2.horizon, Horizon::LongTerm);
         assert_eq!(t2.parent_id.as_deref(), Some("YATD-12"));
         assert_eq!(t2.status, TaskStatus::Blocked);
         assert!(t2.date.is_none());

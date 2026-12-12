@@ -184,7 +184,6 @@ yatd projects bind-repo
 
 ```sh
 yatd herdr panel --placement split --direction right --scope .     # project panel for current repo
-yatd herdr panel-pair --scope .                                     # stacked Daily + Long-term panels
 yatd herdr panel --placement split --scope global,personal --compact
 yatd herdr panel --placement overlay --scope all                    # full board overlay
 ```
@@ -203,12 +202,6 @@ key = "prefix+y"
 type = "plugin_action"
 command = "yatd.panel-project"
 description = "Open YATD Project Panel"
-
-[[keys.command]]
-key = "prefix+shift+y"
-type = "plugin_action"
-command = "yatd.panel-daily-longterm"
-description = "Open YATD Daily + Long-term Panels"
 
 [[keys.command]]
 key = "prefix+m"
@@ -234,11 +227,11 @@ description = "YATD Quick Capture"
 ```sh
 yatd ls --all --sync --json                     # all projects + Global/Personal, synced from Notion
 yatd show <ID> --json                           # inspect full task details, parent, and child slices
-yatd add "Fix OAuth refresh !h" --wait --json   # Daily task today, flushed to Notion immediately
-yatd add --long-term "Auth v2" --due 2026-12-20 --wait --json
+yatd add "Fix OAuth refresh !h" --wait --json   # task scheduled today, flushed to Notion immediately
+yatd add "Auth v2" --due 2026-12-20 --wait --json
 yatd add -g "Renew domain" --wait               # Global minor task (#g)
 yatd add -P "Buy coffee beans" --wait           # Personal minor task (#p)
-yatd slice <ID> "Write token tests" --wait      # 1-day child slice linked to a Long-term task
+yatd slice <ID> "Write token tests" --wait      # subtask linked to a parent task
 yatd status <ID> blocked --note "Waiting on API key" --wait
 yatd edit <ID> --priority high --due 2026-12-10 --wait
 yatd rm <ID> --wait --json                      # trash task in Notion
@@ -265,7 +258,7 @@ Run `yatd` (with no arguments) on any machine to open the standalone live-synced
 
 - **Live sync & auto-reconnect:** header displays `● live` / `○ offline`, last sync timestamp (`HH:MM:SS`), pending count, and active filters; if the daemon restarts, the TUI automatically reconnects.
 - **Two-pane inspector:** terminals `>= 90` columns wide show a live **Task Details** pane on the right (narrow panes/splits automatically stay single-column).
-- **Keybindings:** `j`/`k` move · `Tab`/`1-4` switch views · `Space`/`x` done/reopen · `p` start · `s` cycle status · `!` cycle priority · `h` toggle Daily/Long-term · `a` quick-add · `e` edit title · `n` edit note · `S` slice · `c` carry over · `d`/`Del` delete (with confirmation) · `/` search/filter · `f` Needs-Me · `P` cycle project · `r`/`R` sync/full reconcile · `?` help · `q` quit.
+- **Keybindings:** `j`/`k` move · `Tab`/`1-3` switch views · `Space`/`x` done/reopen · `p` start · `s` cycle status · `!` cycle priority · `a` quick-add · `e` edit title · `n` edit note · `S` subtask · `c` carry over · `d`/`Del` delete (with confirmation) · `/` search/filter · `f` Needs-Me · `P` cycle project · `r`/`R` sync/full reconcile · `?` help · `q` quit.
 
 ## Electron Desktop App (macOS, Windows & Linux)
 

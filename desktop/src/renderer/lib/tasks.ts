@@ -8,6 +8,7 @@ export enum Bucket {
   Today = 4,
   Later = 5,
   Someday = 6,
+  Upcoming = 7,
 }
 
 const LEAD_TIME_MS = 60 * 60 * 1000;
@@ -102,7 +103,7 @@ export function taskBucket(task: TodoTask, now: Date, dayStartHour = 4): Bucket 
 
   if (task.date?.hasTime) {
     const dStart = parseTaskDateStart(task.date.start, true);
-    if (dStart >= end) return null;
+    if (dStart >= end) return Bucket.Upcoming;
     if (dStart < start) return Bucket.Overdue;
     return dStart.getTime() - now.getTime() <= LEAD_TIME_MS ? Bucket.Now : Bucket.Later;
   }
@@ -115,7 +116,7 @@ export function taskBucket(task: TodoTask, now: Date, dayStartHour = 4): Bucket 
 
   if (!dayRef) return Bucket.Someday;
   const dayMid = localMidnight(dayRef);
-  if (dayMid >= end) return null;
+  if (dayMid >= end) return Bucket.Upcoming;
   if (dayMid < start) return Bucket.Overdue;
 
   const planned = scheduledStart(task, now, dayStartHour);
@@ -125,9 +126,8 @@ export function taskBucket(task: TodoTask, now: Date, dayStartHour = 4): Bucket 
   return Bucket.Today;
 }
 
-export function rankDailyTasks(tasks: TodoTask[], now = new Date(), dayStartHour = 4): TodoTask[] {
+export function rankTasks(tasks: TodoTask[], now = new Date(), dayStartHour = 4): TodoTask[] {
   const withBucket = tasks
-    .filter((t) => t.horizon === "Daily")
     .map((t) => ({ task: t, bucket: taskBucket(t, now, dayStartHour) }))
     .filter((item): item is { task: TodoTask; bucket: Bucket } => item.bucket !== null);
 
@@ -143,6 +143,19 @@ export function rankDailyTasks(tasks: TodoTask[], now = new Date(), dayStartHour
       const sb = scheduledStart(b.task, now, dayStartHour)?.getTime();
       if (sa != null && sb != null && sa !== sb) return sa - sb;
     }
+    if (a.bucket === Bucket.Upcoming) {
+      const da = a.task.date
+        ? parseTaskDateStart(a.task.date.start, a.task.date.hasTime).getTime()
+        : a.task.plannedStart
+          ? new Date(a.task.plannedStart).getTime()
+          : Number.MAX_VALUE;
+      const db = b.task.date
+        ? parseTaskDateStart(b.task.date.start, b.task.date.hasTime).getTime()
+        : b.task.plannedStart
+          ? new Date(b.task.plannedStart).getTime()
+          : Number.MAX_VALUE;
+      if (da !== db) return da - db;
+    }
     const pa = priorityRank(a.task.priority);
     const pb = priorityRank(b.task.priority);
     if (pa !== pb) return pa - pb;
@@ -153,49 +166,6 @@ export function rankDailyTasks(tasks: TodoTask[], now = new Date(), dayStartHour
   });
 
   return withBucket.map((item) => item.task);
-}
-
-function longTermStatusRank(status: TaskStatus): number {
-  switch (status) {
-    case "Started":
-      return 0;
-    case "Blocked":
-      return 1;
-    case "Review":
-      return 2;
-    case "Ready":
-      return 3;
-    case "Open":
-      return 4;
-    case "Done":
-      return 5;
-  }
-}
-
-export function rankLongTermTasks(tasks: TodoTask[]): TodoTask[] {
-  return tasks
-    .filter((t) => !t.done && t.status !== "Done" && t.horizon === "Long-term")
-    .slice()
-    .sort((a, b) => {
-      const sa = longTermStatusRank(a.status);
-      const sb = longTermStatusRank(b.status);
-      if (sa !== sb) return sa - sb;
-
-      const da = a.date ? parseTaskDateStart(a.date.start, a.date.hasTime).getTime() : null;
-      const db = b.date ? parseTaskDateStart(b.date.start, b.date.hasTime).getTime() : null;
-      if (da != null && db != null && da !== db) return da - db;
-      if (da != null && db == null) return -1;
-      if (da == null && db != null) return 1;
-
-      const pa = priorityRank(a.priority);
-      const pb = priorityRank(b.priority);
-      if (pa !== pb) return pa - pb;
-
-      const oa = a.order ?? Number.MAX_VALUE;
-      const ob = b.order ?? Number.MAX_VALUE;
-      if (oa !== ob) return oa - ob;
-      return new Date(a.createdTime).getTime() - new Date(b.createdTime).getTime();
-    });
 }
 
 export interface ChildProgress {
@@ -277,10 +247,9 @@ export function collectDescendantIds(rootId: string, tasks: TodoTask[]): Set<str
   return descendants;
 }
 
-export function getOverdueDailyTasks(tasks: TodoTask[], now = new Date(), dayStartHour = 4): TodoTask[] {
+export function getOverdueTasks(tasks: TodoTask[], now = new Date(), dayStartHour = 4): TodoTask[] {
   return tasks.filter(
     (t) =>
-      t.horizon === "Daily" &&
       t.repeat == null &&
       taskBucket(t, now, dayStartHour) === Bucket.Overdue,
   );
@@ -363,6 +332,33 @@ export function formatFullDateTime(iso: string): string {
   });
 }
 
+export function formatRelativeDate(raw: string, hasTime = false, now = new Date()): string {
+  const d = parseTaskDateStart(raw, hasTime);
+  if (Number.isNaN(d.getTime())) return raw;
+
+  const utcDay = (date: Date) => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+  const diffDays = Math.round((utcDay(d) - utcDay(now)) / 86_400_000);
+
+  if (diffDays === 0) return "Today";
+  if (diffDays === -1) return "Yesterday";
+  if (diffDays === 1) return "Tomorrow";
+
+  if (d.getFullYear() === now.getFullYear()) {
+    return d.toLocaleDateString([], { month: "short", day: "numeric" });
+  }
+  return d.toLocaleDateString([], { year: "numeric", month: "short", day: "numeric" });
+}
+
+export function formatFullDate(raw: string, hasTime = false): string {
+  const d = parseTaskDateStart(raw, hasTime);
+  if (Number.isNaN(d.getTime())) return raw;
+  return d.toLocaleDateString([], {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+  });
+}
+
 export function formatDateInputValue(task: TodoTask): string {
   if (!task.date) return "";
   const d = parseTaskDateStart(task.date.start, task.date.hasTime);
@@ -426,4 +422,192 @@ export function summarizeAgentSessions(
     label: `${agentPart}${machinePart}`,
     tooltip,
   };
+}
+
+export type TaskStatusFilter =
+  | "all"
+  | "needs_me"
+  | "Review"
+  | "Blocked"
+  | "Started"
+  | "Ready"
+  | "Open";
+
+export type PriorityFilter = "all" | Priority | "none";
+
+export type TaskSortOption =
+  | "smart"
+  | "updated_desc"
+  | "started_desc"
+  | "started_asc"
+  | "created_desc"
+  | "created_asc"
+  | "priority_asc"
+  | "project_asc"
+  | "title_asc";
+
+export interface TaskQueryOptions {
+  search?: string;
+  projectId?: string;
+  status?: TaskStatusFilter;
+  priority?: PriorityFilter;
+  agent?: string;
+  sort?: TaskSortOption;
+  projectNames?: Map<string, string>;
+}
+
+export function collectDistinctAgents(tasks: TodoTask[]): string[] {
+  const seen = new Map<string, string>();
+  for (const task of tasks) {
+    for (const session of task.agentSessions ?? []) {
+      const trimmed = session.agent.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (!seen.has(key)) {
+        seen.set(key, trimmed);
+      }
+    }
+  }
+  return Array.from(seen.values()).sort((a, b) =>
+    a.localeCompare(b, undefined, { sensitivity: "base" }),
+  );
+}
+
+function toTimestamp(iso?: string | null): number {
+  if (!iso) return 0;
+  const ms = new Date(iso).getTime();
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+function latestActivityTimestamp(task: TodoTask): number {
+  return Math.max(
+    toTimestamp(task.lastEditedTime),
+    toTimestamp(task.startedAt),
+    toTimestamp(task.createdTime),
+  );
+}
+
+function matchesSearchQuery(
+  task: TodoTask,
+  query: string,
+  projectNames?: Map<string, string>,
+): boolean {
+  const fields: Array<string | null | undefined> = [
+    task.title,
+    task.shortId,
+    task.notes,
+    task.projectId ? projectNames?.get(task.projectId) : undefined,
+  ];
+  for (const session of task.agentSessions ?? []) {
+    fields.push(session.agent, session.machine, session.model, session.sessionId);
+  }
+  return fields.some((field) => field && field.toLowerCase().includes(query));
+}
+
+export function filterAndSortTasks(
+  rankedTasks: TodoTask[],
+  options: TaskQueryOptions,
+): TodoTask[] {
+  const query = options.search?.trim().toLowerCase() ?? "";
+  const projectId = options.projectId && options.projectId !== "all" ? options.projectId : null;
+  const status = options.status ?? "all";
+  const priority = options.priority ?? "all";
+  const agent = options.agent ?? "all";
+  const agentLower = agent.trim().toLowerCase();
+  const sort = options.sort ?? "smart";
+
+  const indexed = rankedTasks
+    .map((task, index) => ({ task, index }))
+    .filter(({ task }) => {
+      if (projectId && task.projectId !== projectId) {
+        return false;
+      }
+
+      if (status === "needs_me") {
+        if (task.status !== "Blocked" && task.status !== "Review") return false;
+      } else if (status !== "all" && task.status !== status) {
+        return false;
+      }
+
+      if (priority === "none") {
+        if (task.priority) return false;
+      } else if (priority !== "all" && task.priority !== priority) {
+        return false;
+      }
+
+      if (agent === "__any__") {
+        if (!task.agentSessions || task.agentSessions.length === 0) return false;
+      } else if (agent === "__none__") {
+        if (task.agentSessions && task.agentSessions.length > 0) return false;
+      } else if (agent !== "all") {
+        const hasAgent = task.agentSessions?.some(
+          (s) => s.agent.trim().toLowerCase() === agentLower,
+        );
+        if (!hasAgent) return false;
+      }
+
+      if (query && !matchesSearchQuery(task, query, options.projectNames)) {
+        return false;
+      }
+
+      return true;
+    });
+
+  if (sort === "smart") {
+    return indexed.map((item) => item.task);
+  }
+
+  indexed.sort((a, b) => {
+    let cmp = 0;
+    switch (sort) {
+      case "updated_desc":
+        cmp = latestActivityTimestamp(b.task) - latestActivityTimestamp(a.task);
+        break;
+      case "started_desc": {
+        const aStarted = toTimestamp(a.task.startedAt);
+        const bStarted = toTimestamp(b.task.startedAt);
+        if ((aStarted > 0) !== (bStarted > 0)) {
+          cmp = bStarted > 0 ? 1 : -1;
+        } else if (aStarted > 0 && bStarted > 0) {
+          cmp = bStarted - aStarted;
+        } else {
+          cmp = toTimestamp(b.task.createdTime) - toTimestamp(a.task.createdTime);
+        }
+        break;
+      }
+      case "started_asc": {
+        const aStarted = toTimestamp(a.task.startedAt);
+        const bStarted = toTimestamp(b.task.startedAt);
+        if ((aStarted > 0) !== (bStarted > 0)) {
+          cmp = aStarted > 0 ? -1 : 1;
+        } else if (aStarted > 0 && bStarted > 0) {
+          cmp = aStarted - bStarted;
+        } else {
+          cmp = toTimestamp(a.task.createdTime) - toTimestamp(b.task.createdTime);
+        }
+        break;
+      }
+      case "created_desc":
+        cmp = toTimestamp(b.task.createdTime) - toTimestamp(a.task.createdTime);
+        break;
+      case "created_asc":
+        cmp = toTimestamp(a.task.createdTime) - toTimestamp(b.task.createdTime);
+        break;
+      case "priority_asc":
+        cmp = priorityRank(a.task.priority) - priorityRank(b.task.priority);
+        break;
+      case "project_asc": {
+        const pa = a.task.projectId ? options.projectNames?.get(a.task.projectId) ?? "" : "";
+        const pb = b.task.projectId ? options.projectNames?.get(b.task.projectId) ?? "" : "";
+        cmp = pa.localeCompare(pb, undefined, { sensitivity: "base" });
+        break;
+      }
+      case "title_asc":
+        cmp = a.task.title.localeCompare(b.task.title, undefined, { sensitivity: "base" });
+        break;
+    }
+    return cmp !== 0 ? cmp : a.index - b.index;
+  });
+
+  return indexed.map((item) => item.task);
 }

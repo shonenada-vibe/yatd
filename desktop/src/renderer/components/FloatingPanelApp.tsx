@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Maximize2, Pin, PinOff, RefreshCw } from "lucide-react";
 
 import { useYatdStore } from "../hooks/useYatdStore";
-import { computeChildProgress, rankDailyTasks } from "../lib/tasks";
+import { computeChildProgress, rankTasks } from "../lib/tasks";
 import type { Project, TaskStatus, TodoTask } from "../types";
 import { TaskRow } from "./TaskRow";
 
@@ -35,7 +35,7 @@ export function FloatingPanelApp() {
   }, [allTasks]);
 
   const tasks = useMemo(() => {
-    const ranked = rankDailyTasks(openTasks, new Date(), dayStartHour);
+    const ranked = rankTasks(openTasks, new Date(), dayStartHour);
     if (scope === "today") return ranked;
     if (scope === "reminders") {
       const reminderIds = new Set(
@@ -59,7 +59,7 @@ export function FloatingPanelApp() {
         : scope === "reminders"
           ? projects.find((p) => p.kind === "global")?.dataSourceID ?? null
           : null;
-    await store.quickAdd({ text, defaultProjectId, defaultHorizon: "Daily" });
+    await store.quickAdd({ text, defaultProjectId });
   };
 
   const handleStatusChange = (task: TodoTask, next: TaskStatus) => {

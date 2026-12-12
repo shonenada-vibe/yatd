@@ -16,6 +16,7 @@ import { YatdDaemonClient } from "./daemon";
 import { loadAppIcon } from "./icons";
 import { YatdTray } from "./tray";
 import { createMainWindow, createPanelWindow } from "./windows";
+import { WindowStateStore } from "./windowState";
 
 const appRoot = path.resolve(__dirname, "..");
 
@@ -24,6 +25,7 @@ let mainWindow: BrowserWindow | null = null;
 let panelWindow: BrowserWindow | null = null;
 let tray: YatdTray | null = null;
 let appIcon: Electron.NativeImage | undefined;
+let windowStateStore: WindowStateStore | null = null;
 let latestSnapshot: StoreSnapshot | null = null;
 let latestConnection: DaemonConnectionState = { connected: false, error: null };
 
@@ -50,14 +52,14 @@ function broadcastConnection(state: DaemonConnectionState): void {
 
 function ensureMainWindow(): BrowserWindow {
   if (!mainWindow || mainWindow.isDestroyed()) {
-    mainWindow = createMainWindow(() => isQuitting, appIcon);
+    mainWindow = createMainWindow(() => isQuitting, appIcon, windowStateStore ?? undefined);
   }
   return mainWindow;
 }
 
 function ensurePanelWindow(): BrowserWindow {
   if (!panelWindow || panelWindow.isDestroyed()) {
-    panelWindow = createPanelWindow(() => isQuitting);
+    panelWindow = createPanelWindow(() => isQuitting, windowStateStore ?? undefined);
   }
   return panelWindow;
 }
@@ -113,7 +115,6 @@ function registerIpcHandlers(): void {
       method: "quick_add",
       text: payload.text,
       default_project_id: payload.defaultProjectId ?? null,
-      default_horizon: payload.defaultHorizon ?? null,
     });
     if (resp.snapshot) broadcastSnapshot(resp.snapshot);
     return { snapshot: resp.snapshot ?? latestSnapshot, task: resp.task ?? undefined };
@@ -363,8 +364,9 @@ if (!singleInstance) {
       void app.dock?.show();
     }
 
-    mainWindow = createMainWindow(() => isQuitting, appIcon);
-    panelWindow = createPanelWindow(() => isQuitting);
+    windowStateStore = new WindowStateStore(path.join(app.getPath("userData"), "window-state.json"));
+    mainWindow = createMainWindow(() => isQuitting, appIcon, windowStateStore);
+    panelWindow = createPanelWindow(() => isQuitting, windowStateStore);
 
     tray = new YatdTray({
       onOpenBoard: () => showMainWindow(),
@@ -401,6 +403,26 @@ if (!singleInstance) {
 
   app.on("before-quit", () => {
     isQuitting = true;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      const bounds = mainWindow.getBounds();
+      const prev = windowStateStore?.get("main");
+      const isMaximized = mainWindow.isMaximized();
+      const isFullScreen = mainWindow.isFullScreen();
+      const useNormal = !isMaximized && !mainWindow.isMinimized() && !isFullScreen;
+      windowStateStore?.update(
+        "main",
+        {
+          ...(useNormal ? bounds : prev ?? bounds),
+          isMaximized,
+          isFullScreen,
+        },
+        true,
+      );
+    }
+    if (panelWindow && !panelWindow.isDestroyed()) {
+      windowStateStore?.update("panel", panelWindow.getBounds(), true);
+    }
+    windowStateStore?.flush();
     globalShortcut.unregisterAll();
     daemon.stop();
     tray?.destroy();

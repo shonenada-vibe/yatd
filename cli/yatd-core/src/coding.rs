@@ -3,7 +3,7 @@ use serde_json::{json, Map, Value};
 use thiserror::Error;
 
 use crate::models::{
-    AgentSession, Horizon, Priority, Repeat, Schema, TaskChange, TaskDate, TaskStatus, TodoTask,
+    AgentSession, Priority, Repeat, Schema, TaskChange, TaskDate, TaskStatus, TodoTask,
 };
 
 #[derive(Debug, Error)]
@@ -85,14 +85,6 @@ pub fn task_from_page(page: &Value) -> Option<TodoTask> {
         .map(|(dt, _)| dt);
     let url = page.get("url").and_then(|v| v.as_str()).map(ToString::to_string);
 
-    let horizon = select_name(props.get(Schema::HORIZON))
-        .and_then(Horizon::from_str_opt)
-        .unwrap_or_else(|| {
-            // Backward compatibility: undated legacy tasks without Horizon behave as Long-term only if explicitly tagged;
-            // default legacy behavior treats undated tasks as Daily/Someday unless Horizon is Long-term.
-            Horizon::Daily
-        });
-
     let status = select_name(props.get(Schema::STATUS))
         .and_then(TaskStatus::from_str_opt)
         .unwrap_or_else(|| {
@@ -143,7 +135,6 @@ pub fn task_from_page(page: &Value) -> Option<TodoTask> {
         last_edited_time,
         url,
         project_id: None,
-        horizon,
         status,
         parent_id,
         notes,
@@ -282,10 +273,6 @@ pub fn properties_for_task(task: &TodoTask) -> Map<String, Value> {
     );
     p.insert(Schema::DONE.to_string(), json!({ "checkbox": task.done }));
     p.insert(
-        Schema::HORIZON.to_string(),
-        json!({ "select": { "name": task.horizon.as_str() } }),
-    );
-    p.insert(
         Schema::STATUS.to_string(),
         json!({ "select": { "name": task.status.as_str() } }),
     );
@@ -412,12 +399,6 @@ pub fn properties_for_changes(changes: &[TaskChange]) -> Map<String, Value> {
             }
             TaskChange::PlannedStart(dt) => {
                 p.insert(Schema::PLANNED_START.to_string(), timestamp_property(*dt));
-            }
-            TaskChange::Horizon(h) => {
-                p.insert(
-                    Schema::HORIZON.to_string(),
-                    json!({ "select": { "name": h.as_str() } }),
-                );
             }
             TaskChange::Status(s) => {
                 p.insert(

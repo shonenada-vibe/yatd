@@ -385,6 +385,21 @@ impl NotionSource {
         Ok(())
     }
 
+    pub async fn restore(&self, page_id: &str) -> Result<Option<TodoTask>, NotionError> {
+        let path = format!("/v1/pages/{page_id}");
+        let data = self
+            .transport
+            .api(&path, "PATCH", Some(json!({ "in_trash": false })))
+            .await?;
+        let page: Value = serde_json::from_slice(&data)
+            .map_err(|_| NotionError::UnexpectedResponse(truncate_utf8(&data, 300)))?;
+        let mut restored = task_from_page(&page);
+        if let Some(ref mut t) = restored {
+            t.project_id = Some(self.data_source_id.clone());
+        }
+        Ok(restored)
+    }
+
     pub async fn metadata(&self) -> Result<SourceMetadata, NotionError> {
         let path = format!("/v1/data_sources/{}", self.data_source_id);
         let data = self.transport.api(&path, "GET", None).await?;

@@ -1405,4 +1405,84 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[tokio::test]
+    async fn daemon_restore_task_rpc_restores_trashed_task() {
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let base = std::env::temp_dir().join(format!("yt-restore-rpc-{short_id}"));
+        let cfg_dir = base.join("cfg");
+        let dt_dir = base.join("dt");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        seed_store_with_project(&dt_dir);
+
+        let transport = std::sync::Arc::new(SlowMockTransport::new(5));
+        let hub = DaemonHub::new_with_transport(cfg_dir, dt_dir, transport.clone()).unwrap();
+
+        let (c1, s1) = tokio::io::duplex(8192);
+        let (r1, w1) = tokio::io::split(s1);
+        hub.spawn_client(r1, w1);
+        let (cr1, mut cw1) = tokio::io::split(c1);
+        let mut lines1 = BufReader::new(cr1).lines();
+
+        let mut draft = yatd_core::TodoTask::new_draft("Undo delete item");
+        draft.project_id = Some("ds-1".into());
+        let created = match send_rpc(&mut cw1, &mut lines1, &RpcRequest::CreateTask { task: draft }).await {
+            RpcMessage::Ok { task: Some(t), .. } => t,
+            other => panic!("unexpected create: {other:?}"),
+        };
+
+        let _flushed = send_rpc(&mut cw1, &mut lines1, &RpcRequest::Flush).await;
+        let trashed_task = match send_rpc(
+            &mut cw1,
+            &mut lines1,
+            &RpcRequest::TrashTask {
+                task_id: created.id.clone(),
+            },
+        )
+        .await
+        {
+            RpcMessage::Ok {
+                task: Some(t),
+                snapshot: Some(snap),
+                ..
+            } => {
+                assert!(snap.open.is_empty());
+                t
+            }
+            other => panic!("unexpected trash: {other:?}"),
+        };
+
+        let _flushed2 = send_rpc(&mut cw1, &mut lines1, &RpcRequest::Flush).await;
+        let restored = send_rpc(
+            &mut cw1,
+            &mut lines1,
+            &RpcRequest::RestoreTask { task: trashed_task },
+        )
+        .await;
+        match restored {
+            RpcMessage::Ok {
+                task: Some(t),
+                snapshot: Some(snap),
+                ..
+            } => {
+                assert_eq!(t.title, "Undo delete item");
+                assert_eq!(snap.open.len(), 1);
+            }
+            other => panic!("unexpected restore: {other:?}"),
+        }
+
+        let flush_final = send_rpc(&mut cw1, &mut lines1, &RpcRequest::Flush).await;
+        match flush_final {
+            RpcMessage::Ok {
+                snapshot: Some(snap), ..
+            } => {
+                assert_eq!(snap.pending_count, 0);
+                assert_eq!(snap.open.len(), 1);
+                assert_eq!(transport.patch_paths.lock().unwrap().len(), 2);
+            }
+            other => panic!("unexpected flush: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Maximize2, Pin, PinOff, RefreshCw } from "lucide-react";
+import { Maximize2, Pin, PinOff, RefreshCw, Undo2, X } from "lucide-react";
 
 import { useYatdStore } from "../hooks/useYatdStore";
 import { collectDescendantIds, computeChildProgress, rankTasks } from "../lib/tasks";
@@ -183,6 +183,33 @@ export function FloatingPanelApp() {
           onChange={(e) => setInput(e.target.value)}
         />
       </form>
+
+      {store.toast && (
+        <div className="toast-bar compact" role="status" aria-live="polite">
+          <span className="toast-message">{store.toast.message}</span>
+          <div className="toast-actions">
+            {store.toast.canUndo && (
+              <button
+                type="button"
+                className="btn toast-btn"
+                disabled={store.isUndoing}
+                onClick={() => void store.undo()}
+              >
+                <Undo2 size={12} />
+                <span>Undo</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Dismiss notification"
+              onClick={store.dismissToast}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {menuTask && contextMenu && (
         <TaskContextMenu

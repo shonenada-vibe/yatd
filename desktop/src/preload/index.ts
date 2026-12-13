@@ -9,6 +9,7 @@ import type {
   StoreSnapshot,
   SubtaskOptions,
   TaskChange,
+  TodoTask,
   YatdBridge,
 } from "../renderer/types";
 
@@ -29,6 +30,7 @@ const api: YatdBridge = {
     ipcRenderer.invoke("yatd:detachAgent", taskId, filter),
   carryOver: (taskId: string) => ipcRenderer.invoke("yatd:carryOver", taskId),
   trashTask: (taskId: string) => ipcRenderer.invoke("yatd:trashTask", taskId),
+  restoreTask: (task: TodoTask) => ipcRenderer.invoke("yatd:restoreTask", task),
   moveTask: (taskId: string, targetProjectId: string) =>
     ipcRenderer.invoke("yatd:moveTask", taskId, targetProjectId),
   authStatus: () => ipcRenderer.invoke("yatd:authStatus"),
@@ -45,6 +47,12 @@ const api: YatdBridge = {
   openBoard: () => ipcRenderer.invoke("yatd:openBoard"),
   setPanelAlwaysOnTop: (on: boolean) => ipcRenderer.invoke("yatd:setPanelAlwaysOnTop", on),
   getPlatform: () => ipcRenderer.invoke("yatd:getPlatform"),
+  nativeUndo: () => ipcRenderer.invoke("yatd:nativeUndo"),
+  onUndo: (cb: () => void) => {
+    const listener = () => cb();
+    ipcRenderer.on("yatd:undo", listener);
+    return () => ipcRenderer.removeListener("yatd:undo", listener);
+  },
   onSnapshot: (cb: (snapshot: StoreSnapshot) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, snap: StoreSnapshot) => cb(snap);
     ipcRenderer.on("yatd:snapshot", listener);

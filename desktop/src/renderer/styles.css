@@ -1397,6 +1397,57 @@ body.mode-board {
   font-size: 12px;
 }
 
+.toast-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: 90;
+  max-width: min(560px, calc(100vw - 32px));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  box-shadow: var(--shadow);
+}
+
+.toast-bar.compact {
+  bottom: 52px;
+  max-width: calc(100vw - 20px);
+  padding: 6px 10px;
+  gap: 8px;
+}
+
+.toast-message {
+  font-size: 12.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.toast-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.toast-btn {
+  padding: 4px 8px;
+  font-size: 11.5px;
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.toast-btn:hover {
+  background: var(--accent-soft);
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;

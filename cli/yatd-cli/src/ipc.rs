@@ -81,6 +81,9 @@ pub enum RpcRequest {
         task_id: String,
         target_project_id: String,
     },
+    RestoreTask {
+        task: TodoTask,
+    },
     AuthStatus,
     SetToken {
         token: String,
@@ -1108,6 +1111,27 @@ async fn dispatch_request(
             RpcMessage::Ok {
                 snapshot: Some(guard.store.snapshot.clone()),
                 task: moved,
+                message: None,
+            }
+        }
+        RpcRequest::RestoreTask { mut task } => {
+            let restored = {
+                let mut guard = state.lock().await;
+                task.id = guard.resolve_id(&task.id);
+                if let Some(pid) = task.parent_id.as_ref() {
+                    let resolved_pid = guard.resolve_id(pid);
+                    task.parent_id = Some(resolved_pid);
+                }
+                let inflight = guard.in_flight_creates.clone();
+                let restored = guard.store.enqueue_restore_with_inflight(task, &inflight);
+                let _ = tx.send(guard.store.snapshot.clone());
+                restored
+            };
+            trigger_background_flush(state, sync_lock, tx, cfg_dir);
+            let guard = state.lock().await;
+            RpcMessage::Ok {
+                snapshot: Some(guard.store.snapshot.clone()),
+                task: Some(restored),
                 message: None,
             }
         }

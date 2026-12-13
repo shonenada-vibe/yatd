@@ -137,6 +137,7 @@ export interface YatdBridge {
   ) => Promise<StoreSnapshot>;
   carryOver: (taskId: string) => Promise<StoreSnapshot>;
   trashTask: (taskId: string) => Promise<StoreSnapshot>;
+  restoreTask: (task: TodoTask) => Promise<StoreSnapshot>;
   moveTask: (
     taskId: string,
     targetProjectId: string,
@@ -153,6 +154,8 @@ export interface YatdBridge {
   openBoard: () => Promise<void>;
   setPanelAlwaysOnTop: (on: boolean) => Promise<void>;
   getPlatform: () => Promise<NodeJS.Platform>;
+  nativeUndo: () => Promise<void>;
+  onUndo: (cb: () => void) => () => void;
   onSnapshot: (cb: (snapshot: StoreSnapshot) => void) => () => void;
   onConnection: (cb: (state: DaemonConnectionState) => void) => () => void;
 }

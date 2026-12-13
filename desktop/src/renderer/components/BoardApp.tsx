@@ -15,6 +15,7 @@ import {
   Search,
   Settings,
   Sun,
+  Undo2,
   X,
 } from "lucide-react";
 
@@ -673,6 +674,7 @@ export function BoardApp() {
   const menuTask = contextMenu ? taskMap.get(contextMenu.taskId) ?? null : null;
 
   const sidebarShortcut = store.platform === "darwin" ? "⌘\\" : "Ctrl+\\";
+  const undoShortcut = store.platform === "darwin" ? "⌘Z" : "Ctrl+Z";
 
   return (
     <div className={`app-shell ${sidebarHidden ? "sidebar-hidden" : ""}`}>
@@ -848,6 +850,20 @@ export function BoardApp() {
           </div>
 
           <div className="topbar-actions">
+            <button
+              type="button"
+              className="icon-btn"
+              disabled={!store.canUndo || store.isUndoing}
+              title={
+                store.lastUndoLabel
+                  ? `Undo: ${store.lastUndoLabel} (${undoShortcut})`
+                  : `Nothing to undo (${undoShortcut})`
+              }
+              aria-label="Undo last action"
+              onClick={() => void store.undo()}
+            >
+              <Undo2 size={15} />
+            </button>
             {view.kind !== "schedule" && (
               <div className="filter-pills">
                 {(
@@ -939,9 +955,7 @@ export function BoardApp() {
                 <button
                   type="button"
                   className="btn"
-                  onClick={() => {
-                    for (const t of scopedOverdue) void store.carryOver(t.id);
-                  }}
+                  onClick={() => void store.carryOverMany(scopedOverdue.map((t) => t.id))}
                 >
                   Carry All to Today
                 </button>
@@ -1104,6 +1118,48 @@ export function BoardApp() {
             void store.trashTask(t.id);
           }}
         />
+      )}
+
+      {store.toast && (
+        <div className="toast-bar" role="status" aria-live="polite">
+          <span className="toast-message">{store.toast.message}</span>
+          <div className="toast-actions">
+            {store.toast.canUndo && (
+              <button
+                type="button"
+                className="btn toast-btn"
+                disabled={store.isUndoing}
+                onClick={() => void store.undo()}
+              >
+                <Undo2 size={13} />
+                <span>Undo</span>
+              </button>
+            )}
+            {!store.toast.canUndo &&
+              store.toast.taskId &&
+              taskMap.has(store.toast.taskId) && (
+                <button
+                  type="button"
+                  className="btn toast-btn"
+                  onClick={() => {
+                    if (store.toast?.taskId) {
+                      setSelectedTaskId(store.toast.taskId);
+                    }
+                  }}
+                >
+                  Inspect
+                </button>
+              )}
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Dismiss notification"
+              onClick={store.dismissToast}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        </div>
       )}
 
       {showSettings && (

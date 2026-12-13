@@ -844,4 +844,81 @@ exit 1
 
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[tokio::test]
+    async fn restore_cancels_queued_trash_or_untrashes_remote_page() {
+        struct RestoreMockTransport {
+            patches: Mutex<Vec<(String, Value)>>,
+        }
+
+        #[async_trait]
+        impl NotionTransport for RestoreMockTransport {
+            async fn api(
+                &self,
+                path: &str,
+                method: &str,
+                body: Option<Value>,
+            ) -> Result<Vec<u8>, NotionError> {
+                if method == "PATCH" && path.starts_with("/v1/pages/") {
+                    let payload = body.unwrap_or_default();
+                    self.patches.lock().unwrap().push((path.to_string(), payload));
+                    return Ok(serde_json::to_vec(&json!({
+                        "object": "page",
+                        "id": "page-1",
+                        "created_time": "2026-12-12T08:00:00.000Z",
+                        "last_edited_time": "2026-12-12T08:01:00.000Z",
+                        "in_trash": false,
+                        "properties": {
+                            "Name": { "title": [{ "plain_text": "Restored item" }] },
+                            "Done": { "checkbox": false },
+                            "Status": { "select": { "name": "Review" } }
+                        }
+                    }))
+                    .unwrap());
+                }
+                Ok(b"{}".to_vec())
+            }
+        }
+
+        // Case A: restoring while Trash is still queued cancels the Trash without touching Notion
+        let dir = std::env::temp_dir().join(format!("yatd-restore-{}", Uuid::new_v4()));
+        let mut store = LocalStore::load(&dir).unwrap();
+        let mut task = TodoTask::new_draft("Restored item");
+        task.id = "page-1".into();
+        task.project_id = Some("ds-1".into());
+        task.status = TaskStatus::Review;
+        store.snapshot.open = vec![task.clone()];
+
+        store.enqueue_trash("page-1");
+        assert_eq!(store.queue.len(), 1);
+        assert!(store.snapshot.open.is_empty());
+
+        store.enqueue_restore(task.clone());
+        assert!(store.queue.is_empty());
+        assert_eq!(store.snapshot.open.len(), 1);
+
+        // Case B: restoring after Trash already flushed sends PATCH in_trash=false and restores snapshot
+        let transport = Arc::new(RestoreMockTransport {
+            patches: Mutex::new(Vec::new()),
+        });
+        let engine = SyncEngine::new(transport.clone());
+
+        store.enqueue_trash("page-1");
+        engine.flush_queue(&mut store).await.unwrap();
+        assert!(store.snapshot.open.is_empty());
+
+        store.enqueue_restore(task);
+        assert_eq!(store.queue.len(), 1);
+        engine.flush_queue(&mut store).await.unwrap();
+
+        assert!(store.queue.is_empty());
+        assert_eq!(store.snapshot.open.len(), 1);
+        assert_eq!(store.snapshot.open[0].status, TaskStatus::Review);
+        let patches = transport.patches.lock().unwrap();
+        assert_eq!(patches.len(), 2);
+        assert_eq!(patches[0], ("/v1/pages/page-1".into(), json!({ "in_trash": true })));
+        assert_eq!(patches[1], ("/v1/pages/page-1".into(), json!({ "in_trash": false })));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

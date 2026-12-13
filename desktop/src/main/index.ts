@@ -1,4 +1,4 @@
-import { app, BrowserWindow, globalShortcut, ipcMain, shell } from "electron";
+import { app, BrowserWindow, globalShortcut, ipcMain, Menu, shell } from "electron";
 import path from "node:path";
 
 import type {
@@ -11,6 +11,7 @@ import type {
   StoreSnapshot,
   SubtaskOptions,
   TaskChange,
+  TodoTask,
 } from "../renderer/types";
 import { YatdDaemonClient } from "./daemon";
 import { loadAppIcon } from "./icons";
@@ -211,6 +212,13 @@ function registerIpcHandlers(): void {
     return resp.snapshot ?? latestSnapshot;
   });
 
+  ipcMain.handle("yatd:restoreTask", async (_event, task: TodoTask) => {
+    await daemon.ensureRunning();
+    const resp = await daemon.request({ method: "restore_task", task });
+    if (resp.snapshot) broadcastSnapshot(resp.snapshot);
+    return resp.snapshot ?? latestSnapshot;
+  });
+
   ipcMain.handle(
     "yatd:moveTask",
     async (_event, taskId: string, targetProjectId: string) => {
@@ -355,7 +363,60 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle("yatd:getPlatform", () => process.platform);
+  ipcMain.handle("yatd:nativeUndo", (event) => {
+    event.sender.undo();
+  });
   ipcMain.handle("yatd:connectionState", () => latestConnection);
+}
+
+function setupApplicationMenu(): void {
+  const isMac = process.platform === "darwin";
+  const template: Electron.MenuItemConstructorOptions[] = [
+    ...(isMac
+      ? [
+          {
+            label: app.name,
+            submenu: [
+              { role: "about" as const },
+              { type: "separator" as const },
+              { role: "services" as const },
+              { type: "separator" as const },
+              { role: "hide" as const },
+              { role: "hideOthers" as const },
+              { role: "unhide" as const },
+              { type: "separator" as const },
+              { role: "quit" as const },
+            ],
+          },
+        ]
+      : []),
+    {
+      label: "Edit",
+      submenu: [
+        {
+          label: "Undo",
+          accelerator: "CmdOrCtrl+Z",
+          click: () => {
+            const focused = BrowserWindow.getFocusedWindow();
+            if (focused && !focused.isDestroyed()) {
+              focused.webContents.send("yatd:undo");
+            }
+          },
+        },
+        { role: "redo" },
+        { type: "separator" },
+        { role: "cut" },
+        { role: "copy" },
+        { role: "paste" },
+        { role: "selectAll" },
+      ],
+    },
+    {
+      label: "Window",
+      submenu: [{ role: "minimize" }, { role: "close" }],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
 app.setName("YATD");
@@ -370,6 +431,7 @@ if (!singleInstance) {
 
   void app.whenReady().then(() => {
     registerIpcHandlers();
+    setupApplicationMenu();
     appIcon = loadAppIcon(appRoot);
     if (process.platform === "darwin") {
       if (appIcon && !appIcon.isEmpty()) {

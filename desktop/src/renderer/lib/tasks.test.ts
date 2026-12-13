@@ -27,6 +27,14 @@ import {
   rankTasks,
   summarizeAgentSessions,
 } from "./tasks";
+import {
+  buildReverseChanges,
+  describeUpdateChanges,
+  formatTaskLabel,
+  MAX_UNDO_STACK,
+  pushUndoEntry,
+  type UndoEntry,
+} from "./undo";
 
 function makeTask(overrides: Partial<TodoTask>): TodoTask {
   return {
@@ -476,5 +484,63 @@ describe("windowState persistence and sanitization", () => {
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+});
+
+describe("undo helpers", () => {
+  it("builds exact reverse TaskChanges and concise labels", () => {
+    const prev = makeTask({
+      id: "task-1",
+      shortId: "YATD-12",
+      title: "Fix sidebar alignment",
+      status: "Open",
+      done: false,
+      priority: "Medium",
+      notes: "Original notes",
+      date: { start: "2026-12-12", hasTime: false },
+      startedAt: null,
+      finishedAt: null,
+      parentId: "parent-1",
+    });
+
+    const forward = [
+      { type: "status" as const, value: "Review" as const },
+      { type: "notes" as const, value: "Updated notes" },
+      { type: "parentId" as const, value: null },
+      { type: "priority" as const, value: "High" as const },
+    ];
+
+    expect(buildReverseChanges(prev, forward)).toEqual([
+      { type: "status", value: "Open" },
+      { type: "notes", value: "Original notes" },
+      { type: "parentId", value: "parent-1" },
+      { type: "priority", value: "Medium" },
+    ]);
+
+    expect(describeUpdateChanges(prev, [{ type: "status", value: "Review" }])).toBe(
+      'Set "YATD-12 · Fix sidebar alignment" to Review',
+    );
+    expect(describeUpdateChanges(prev, forward)).toBe('Updated "YATD-12 · Fix sidebar alignment"');
+  });
+
+  it("caps undo stack at MAX_UNDO_STACK and truncates long labels", () => {
+    const longTask = makeTask({
+      id: "task-long",
+      shortId: "YATD-99",
+      title: "A".repeat(60),
+    });
+    expect(formatTaskLabel(longTask).length).toBeLessThan(55);
+
+    let stack: UndoEntry[] = [];
+    for (let i = 0; i < MAX_UNDO_STACK + 5; i += 1) {
+      stack = pushUndoEntry(stack, {
+        id: `u-${i}`,
+        label: `Action ${i}`,
+        action: { kind: "trash", taskId: `t-${i}` },
+      });
+    }
+    expect(stack).toHaveLength(MAX_UNDO_STACK);
+    expect(stack[0].id).toBe("u-5");
+    expect(stack[stack.length - 1].id).toBe(`u-${MAX_UNDO_STACK + 4}`);
   });
 });

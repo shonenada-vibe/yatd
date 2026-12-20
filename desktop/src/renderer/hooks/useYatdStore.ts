@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { collectDescendantIds } from "../lib/tasks";
 import {
+  buildCompleteUndoAction,
+  buildCompleteUndoLabel,
+  buildCompletionRestoreAction,
   buildReverseChanges,
   describeUpdateChanges,
   formatTaskLabel,
@@ -280,30 +284,36 @@ export function useYatdStore() {
     [recordUndo, runAction],
   );
 
+  const findOpenDescendants = useCallback(
+    (taskId: string, snap = snapshotRef.current): TodoTask[] => {
+      if (!snap) return [];
+      const all = [...snap.open, ...snap.doneToday];
+      const descendantIds = collectDescendantIds(taskId, all);
+      if (descendantIds.size === 0) return [];
+      return all.filter(
+        (t) => descendantIds.has(t.id) && (!t.done || t.status !== "Done"),
+      );
+    },
+    [],
+  );
+
   const completeTask = useCallback(
     async (taskId: string) => {
       const prev = findTaskInSnapshot(taskId);
+      const openDescendants = findOpenDescendants(taskId);
       const snap = await runAction(() => window.yatd.completeTask(taskId));
       if (snap) {
         setSnapshot(snap);
         if (prev) {
           recordUndo({
-            label: `Completed "${formatTaskLabel(prev)}"`,
+            label: buildCompleteUndoLabel(prev, openDescendants.length),
             taskId: prev.id,
-            action: {
-              kind: "update",
-              taskId: prev.id,
-              changes: [
-                { type: "done", value: prev.done },
-                { type: "status", value: prev.status },
-                { type: "finishedAt", value: prev.finishedAt ?? null },
-              ],
-            },
+            action: buildCompleteUndoAction(prev, openDescendants),
           });
         }
       }
     },
-    [findTaskInSnapshot, recordUndo, runAction],
+    [findOpenDescendants, findTaskInSnapshot, recordUndo, runAction],
   );
 
   const reopenTask = useCallback(
@@ -360,22 +370,48 @@ export function useYatdStore() {
   const updateTask = useCallback(
     async (taskId: string, changes: TaskChange[]) => {
       const prev = findTaskInSnapshot(taskId);
+      const transitionsToDone =
+        prev !== undefined &&
+        ((!prev.done && changes.some((c) => c.type === "done" && c.value)) ||
+          (prev.status !== "Done" &&
+            changes.some((c) => c.type === "status" && c.value === "Done")));
+      const openDescendants = transitionsToDone ? findOpenDescendants(taskId) : [];
       const snap = await runAction(() => window.yatd.updateTask(taskId, changes));
       if (snap) {
         setSnapshot(snap);
         if (prev && changes.length > 0) {
           const reverse = buildReverseChanges(prev, changes);
           if (reverse.length > 0) {
-            recordUndo({
-              label: describeUpdateChanges(prev, changes),
+            const rootAction: UndoAction = {
+              kind: "update",
               taskId: prev.id,
-              action: { kind: "update", taskId: prev.id, changes: reverse },
+              changes: reverse,
+            };
+            const action: UndoAction =
+              openDescendants.length > 0
+                ? {
+                    kind: "batch",
+                    actions: [
+                      rootAction,
+                      ...openDescendants.map(buildCompletionRestoreAction),
+                    ],
+                  }
+                : rootAction;
+            const baseLabel = describeUpdateChanges(prev, changes);
+            const label =
+              openDescendants.length > 0
+                ? `${baseLabel} (+${openDescendants.length} subtask${openDescendants.length === 1 ? "" : "s"})`
+                : baseLabel;
+            recordUndo({
+              label,
+              taskId: prev.id,
+              action,
             });
           }
         }
       }
     },
-    [findTaskInSnapshot, recordUndo, runAction],
+    [findOpenDescendants, findTaskInSnapshot, recordUndo, runAction],
   );
 
   const sliceTask = useCallback(

@@ -630,6 +630,7 @@ mod tests {
                 let seq = self.post_count.fetch_add(1, Ordering::SeqCst) + 1;
                 let id = format!("page-created-{seq}");
                 let props = body.unwrap().get("properties").cloned().unwrap();
+                let done_flag = props["Done"]["checkbox"].as_bool().unwrap_or(false);
                 let status_name = props["Status"]["select"]["name"].as_str().unwrap_or("Open");
                 let parent_rt = props.get("Parent ID").cloned().unwrap_or_else(|| json!({ "rich_text": [] }));
                 let notes_rt = props.get("Notes").cloned().unwrap_or_else(|| json!({ "rich_text": [] }));
@@ -642,7 +643,7 @@ mod tests {
                     "properties": {
                         "Name": { "title": [{ "plain_text": props["Name"]["title"][0]["text"]["content"].as_str().unwrap_or("New") }] },
                         "YATD Creation ID": props["YATD Creation ID"].clone(),
-                        "Done": { "checkbox": false },
+                        "Done": { "checkbox": done_flag },
                         "Horizon": { "select": { "name": "Daily" } },
                         "Status": { "select": { "name": status_name } },
                         "Parent ID": { "rich_text": parent_rt["rich_text"].as_array().cloned().unwrap_or_default().into_iter().map(|item| json!({ "plain_text": item["text"]["content"].as_str().unwrap_or("") })).collect::<Vec<_>>() },
@@ -1339,7 +1340,7 @@ mod tests {
         store.save().unwrap();
 
         let transport = std::sync::Arc::new(SlowMockTransport::new(5));
-        let hub = DaemonHub::new_with_transport(cfg_dir, dt_dir, transport).unwrap();
+        let hub = DaemonHub::new_with_transport(cfg_dir, dt_dir, transport.clone()).unwrap();
 
         let (c1, s1) = tokio::io::duplex(8192);
         let (r1, w1) = tokio::io::split(s1);
@@ -1481,6 +1482,103 @@ mod tests {
                 assert_eq!(transport.patch_paths.lock().unwrap().len(), 2);
             }
             other => panic!("unexpected flush: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn daemon_complete_task_cascades_to_subtasks() {
+        let base = std::env::temp_dir().join(format!("yatd-complete-cascade-{}", uuid::Uuid::new_v4()));
+        let cfg_dir = base.join("cfg");
+        let dt_dir = base.join("data");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&dt_dir).unwrap();
+
+        let mut store = yatd_core::LocalStore::load(&dt_dir).unwrap();
+        store.snapshot.settings.projects = vec![yatd_core::Project::new("ds-1", "Alpha")];
+        store.save().unwrap();
+
+        let transport = std::sync::Arc::new(SlowMockTransport::new(5));
+        let hub = DaemonHub::new_with_transport(cfg_dir, dt_dir, transport.clone()).unwrap();
+
+        let (c1, s1) = tokio::io::duplex(8192);
+        let (r1, w1) = tokio::io::split(s1);
+        hub.spawn_client(r1, w1);
+        let (cr1, mut cw1) = tokio::io::split(c1);
+        let mut lines1 = BufReader::new(cr1).lines();
+
+        let mut parent = yatd_core::TodoTask::new_draft("Parent feature");
+        parent.project_id = Some("ds-1".into());
+        let parent_id = match send_rpc(&mut cw1, &mut lines1, &RpcRequest::CreateTask { task: parent }).await {
+            RpcMessage::Ok { task: Some(t), .. } => t.id,
+            other => panic!("unexpected create parent: {other:?}"),
+        };
+
+        let child_id = match send_rpc(
+            &mut cw1,
+            &mut lines1,
+            &RpcRequest::SliceTask {
+                parent_id: parent_id.clone(),
+                title: "Child step 1".into(),
+                status: None,
+                notes: None,
+                session: None,
+            },
+        )
+        .await
+        {
+            RpcMessage::Ok { task: Some(t), .. } => t.id,
+            other => panic!("unexpected slice child: {other:?}"),
+        };
+
+        let _grandchild = send_rpc(
+            &mut cw1,
+            &mut lines1,
+            &RpcRequest::SliceTask {
+                parent_id: child_id,
+                title: "Grandchild step".into(),
+                status: None,
+                notes: None,
+                session: None,
+            },
+        )
+        .await;
+
+        // Flush creates first so completing exercises remote PATCH updates for parent + subtasks.
+        let _flushed_creates = send_rpc(&mut cw1, &mut lines1, &RpcRequest::Flush).await;
+
+        let complete_resp = send_rpc(
+            &mut cw1,
+            &mut lines1,
+            &RpcRequest::CompleteTask { task_id: parent_id },
+        )
+        .await;
+        match complete_resp {
+            RpcMessage::Ok {
+                task: Some(done_parent),
+                snapshot: Some(snap),
+                ..
+            } => {
+                assert!(done_parent.done);
+                assert!(snap.open.is_empty());
+                assert_eq!(snap.done_today.len(), 3);
+                assert!(snap.done_today.iter().all(|t| t.done && t.status == yatd_core::TaskStatus::Done));
+            }
+            other => panic!("unexpected complete response: {other:?}"),
+        }
+
+        let flush_resp = send_rpc(&mut cw1, &mut lines1, &RpcRequest::Flush).await;
+        match flush_resp {
+            RpcMessage::Ok {
+                snapshot: Some(snap), ..
+            } => {
+                assert_eq!(snap.pending_count, 0);
+                assert!(snap.open.is_empty());
+                assert_eq!(snap.done_today.len(), 3);
+                assert_eq!(transport.patch_paths.lock().unwrap().len(), 3);
+            }
+            other => panic!("unexpected flush response: {other:?}"),
         }
 
         let _ = std::fs::remove_dir_all(&base);

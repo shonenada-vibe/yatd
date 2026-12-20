@@ -28,6 +28,8 @@ import {
   summarizeAgentSessions,
 } from "./tasks";
 import {
+  buildCompleteUndoAction,
+  buildCompleteUndoLabel,
   buildReverseChanges,
   describeUpdateChanges,
   formatTaskLabel,
@@ -542,5 +544,79 @@ describe("undo helpers", () => {
     expect(stack).toHaveLength(MAX_UNDO_STACK);
     expect(stack[0].id).toBe("u-5");
     expect(stack[stack.length - 1].id).toBe(`u-${MAX_UNDO_STACK + 4}`);
+  });
+
+  it("builds single or batch undo actions when completing a task with open subtasks", () => {
+    const parent = makeTask({
+      id: "p1",
+      shortId: "YATD-10",
+      title: "Ship release",
+      status: "Started",
+      done: false,
+    });
+    const child1 = makeTask({
+      id: "c1",
+      parentId: "p1",
+      title: "Run tests",
+      status: "Review",
+      done: false,
+    });
+    const child2 = makeTask({
+      id: "c2",
+      parentId: "p1",
+      title: "Publish tag",
+      status: "Open",
+      done: false,
+    });
+
+    expect(buildCompleteUndoLabel(parent, 0)).toBe('Completed "YATD-10 · Ship release"');
+    expect(buildCompleteUndoAction(parent, [])).toEqual({
+      kind: "update",
+      taskId: "p1",
+      changes: [
+        { type: "done", value: false },
+        { type: "status", value: "Started" },
+        { type: "finishedAt", value: null },
+      ],
+    });
+
+    expect(buildCompleteUndoLabel(parent, 1)).toBe(
+      'Completed "YATD-10 · Ship release" (+1 subtask)',
+    );
+    expect(buildCompleteUndoLabel(parent, 2)).toBe(
+      'Completed "YATD-10 · Ship release" (+2 subtasks)',
+    );
+    expect(buildCompleteUndoAction(parent, [child1, child2])).toEqual({
+      kind: "batch",
+      actions: [
+        {
+          kind: "update",
+          taskId: "p1",
+          changes: [
+            { type: "done", value: false },
+            { type: "status", value: "Started" },
+            { type: "finishedAt", value: null },
+          ],
+        },
+        {
+          kind: "update",
+          taskId: "c1",
+          changes: [
+            { type: "done", value: false },
+            { type: "status", value: "Review" },
+            { type: "finishedAt", value: null },
+          ],
+        },
+        {
+          kind: "update",
+          taskId: "c2",
+          changes: [
+            { type: "done", value: false },
+            { type: "status", value: "Open" },
+            { type: "finishedAt", value: null },
+          ],
+        },
+      ],
+    });
   });
 });

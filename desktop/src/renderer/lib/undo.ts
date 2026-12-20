@@ -23,6 +23,40 @@ export function formatTaskLabel(task: TodoTask): string {
   return `${id} · ${title}`;
 }
 
+export function buildCompletionRestoreAction(task: TodoTask): UndoAction {
+  return {
+    kind: "update",
+    taskId: task.id,
+    changes: [
+      { type: "done", value: task.done },
+      { type: "status", value: task.status },
+      { type: "finishedAt", value: task.finishedAt ?? null },
+    ],
+  };
+}
+
+export function buildCompleteUndoAction(
+  prev: TodoTask,
+  openDescendants: TodoTask[],
+): UndoAction {
+  const rootRestore = buildCompletionRestoreAction(prev);
+  if (openDescendants.length === 0) {
+    return rootRestore;
+  }
+  return {
+    kind: "batch",
+    actions: [rootRestore, ...openDescendants.map(buildCompletionRestoreAction)],
+  };
+}
+
+export function buildCompleteUndoLabel(prev: TodoTask, descendantCount: number): string {
+  const base = `Completed "${formatTaskLabel(prev)}"`;
+  if (descendantCount <= 0) {
+    return base;
+  }
+  return `${base} (+${descendantCount} subtask${descendantCount === 1 ? "" : "s"})`;
+}
+
 export function buildReverseChanges(prev: TodoTask, changes: TaskChange[]): TaskChange[] {
   const reverse: TaskChange[] = [];
   for (const c of changes) {

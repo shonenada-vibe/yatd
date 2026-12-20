@@ -921,4 +921,128 @@ exit 1
 
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn complete_task_cascades_to_nested_subtasks_and_preserves_already_done_children() {
+        let dir = std::env::temp_dir().join(format!("yatd-cascade-done-{}", Uuid::new_v4()));
+        let mut store = LocalStore::load(&dir).unwrap();
+
+        let earlier = Utc.with_ymd_and_hms(2026, 12, 18, 8, 0, 0).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 18, 12, 0, 0).unwrap();
+
+        let mut parent = TodoTask::new_draft("Parent task");
+        parent.id = "parent-1".into();
+        parent.project_id = Some("ds-1".into());
+
+        let mut child_open = TodoTask::new_draft("Open child");
+        child_open.id = "child-open".into();
+        child_open.project_id = Some("ds-1".into());
+        child_open.parent_id = Some("parent-1".into());
+        child_open.status = TaskStatus::Review;
+
+        let mut child_done = TodoTask::new_draft("Already done child");
+        child_done.id = "child-done".into();
+        child_done.project_id = Some("ds-1".into());
+        child_done.parent_id = Some("parent-1".into());
+        child_done.done = true;
+        child_done.status = TaskStatus::Done;
+        child_done.finished_at = Some(earlier);
+
+        let mut grandchild = TodoTask::new_draft("Open grandchild");
+        grandchild.id = "grandchild-1".into();
+        grandchild.project_id = Some("ds-1".into());
+        grandchild.parent_id = Some("child-done".into());
+
+        let mut unrelated = TodoTask::new_draft("Unrelated task");
+        unrelated.id = "other-1".into();
+        unrelated.project_id = Some("ds-1".into());
+
+        store.snapshot.open = vec![parent, child_open, grandchild, unrelated];
+        store.snapshot.done_today = vec![child_done];
+
+        let completed = store.enqueue_complete_task("parent-1", now).unwrap();
+        assert!(completed.done);
+        assert_eq!(completed.status, TaskStatus::Done);
+        assert_eq!(completed.finished_at, Some(now));
+
+        // Only unrelated remains open.
+        assert_eq!(store.snapshot.open.len(), 1);
+        assert_eq!(store.snapshot.open[0].id, "other-1");
+
+        // Parent + open child + open grandchild + already-done child are all in done_today.
+        assert_eq!(store.snapshot.done_today.len(), 4);
+        let done_child_open = store
+            .snapshot
+            .done_today
+            .iter()
+            .find(|t| t.id == "child-open")
+            .unwrap();
+        assert!(done_child_open.done);
+        assert_eq!(done_child_open.status, TaskStatus::Done);
+        assert_eq!(done_child_open.finished_at, Some(now));
+
+        let done_grandchild = store
+            .snapshot
+            .done_today
+            .iter()
+            .find(|t| t.id == "grandchild-1")
+            .unwrap();
+        assert!(done_grandchild.done);
+        assert_eq!(done_grandchild.status, TaskStatus::Done);
+        assert_eq!(done_grandchild.finished_at, Some(now));
+
+        // Already-done child must keep its original finished_at and not enqueue a redundant update.
+        let preserved_child = store
+            .snapshot
+            .done_today
+            .iter()
+            .find(|t| t.id == "child-done")
+            .unwrap();
+        assert_eq!(preserved_child.finished_at, Some(earlier));
+        assert_eq!(store.queue.len(), 3); // parent + child-open + grandchild-1
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn update_task_transition_to_done_cascades_and_handles_cycles() {
+        let dir = std::env::temp_dir().join(format!("yatd-update-done-{}", Uuid::new_v4()));
+        let mut store = LocalStore::load(&dir).unwrap();
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 18, 12, 30, 0).unwrap();
+
+        let mut a = TodoTask::new_draft("Task A");
+        a.id = "a".into();
+        a.project_id = Some("ds-1".into());
+        a.parent_id = Some("b".into()); // cycle A <-> B
+
+        let mut b = TodoTask::new_draft("Task B");
+        b.id = "b".into();
+        b.project_id = Some("ds-1".into());
+        b.parent_id = Some("a".into());
+
+        store.snapshot.open = vec![a.clone(), b];
+
+        let changes = a.status_changes(TaskStatus::Done, now);
+        let updated = store.enqueue_update("a", changes).unwrap();
+        assert!(updated.done);
+        assert!(store.snapshot.open.is_empty());
+        assert_eq!(store.snapshot.done_today.len(), 2);
+
+        // Editing notes on an already-done parent should NOT cascade to a later-reopened child.
+        store.enqueue_update(
+            "b",
+            vec![
+                TaskChange::Done(false),
+                TaskChange::Status(TaskStatus::Open),
+                TaskChange::FinishedAt(None),
+            ],
+        );
+        assert_eq!(store.snapshot.open.len(), 1);
+        store.enqueue_update("a", vec![TaskChange::Notes(Some("Post-done note".into()))]);
+        assert_eq!(store.snapshot.open.len(), 1);
+        assert_eq!(store.snapshot.open[0].id, "b");
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

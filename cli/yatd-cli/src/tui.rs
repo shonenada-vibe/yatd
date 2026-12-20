@@ -825,8 +825,7 @@ async fn send_rpc(app: &mut AppState, req: RpcRequest, client: Option<&DaemonCli
             }
             RpcRequest::CompleteTask { task_id } => {
                 if let Some(t) = store.find_task_by_ref(&task_id) {
-                    let changes = t.complete_changes(Utc::now());
-                    store.enqueue_update(&t.id, changes);
+                    store.enqueue_complete_task(&t.id, Utc::now());
                 }
             }
             RpcRequest::ReopenTask { task_id } => {

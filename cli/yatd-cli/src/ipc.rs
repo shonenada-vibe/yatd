@@ -792,26 +792,10 @@ async fn dispatch_request(
                         error: format!("Task not found: {task_id}"),
                     };
                 };
-                let changes = task.complete_changes(now);
                 let inflight = guard.in_flight_creates.clone();
                 let updated = guard
                     .store
-                    .enqueue_update_with_inflight(&task.id, changes, &inflight);
-                let day_start = guard.store.snapshot.settings.day_start_hour.unwrap_or(4);
-                let planner = Planner::new(day_start);
-                if let Some(next) = planner.next_instance(&task, now) {
-                    let existing: Vec<TodoTask> = guard
-                        .store
-                        .snapshot
-                        .open
-                        .iter()
-                        .filter(|t| t.title == next.title)
-                        .cloned()
-                        .collect();
-                    if !planner.already_scheduled(&next, &existing) {
-                        guard.store.enqueue_create(next);
-                    }
-                }
+                    .enqueue_complete_task_with_inflight(&task.id, now, &inflight);
                 let _ = tx.send(guard.store.snapshot.clone());
                 updated
             };

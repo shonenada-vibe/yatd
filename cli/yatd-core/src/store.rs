@@ -329,12 +329,57 @@ impl LocalStore {
         self.enqueue_update_with_inflight(task_id, changes, &HashSet::new())
     }
 
-    pub fn enqueue_update_with_inflight(
+    /// Returns all unfinished descendant tasks of `root_id` in BFS order, guarding against cycles.
+    pub fn open_descendants(&self, root_id: &str) -> Vec<TodoTask> {
+        let all_tasks: Vec<TodoTask> = self
+            .snapshot
+            .open
+            .iter()
+            .chain(self.snapshot.done_today.iter())
+            .cloned()
+            .collect();
+
+        let mut children_by_parent: HashMap<String, Vec<TodoTask>> = HashMap::new();
+        for t in &all_tasks {
+            if let Some(ref pid) = t.parent_id {
+                if pid != &t.id {
+                    children_by_parent
+                        .entry(pid.clone())
+                        .or_default()
+                        .push(t.clone());
+                }
+            }
+        }
+
+        let mut descendants = Vec::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        visited.insert(root_id.to_string());
+        queue.push_back(root_id.to_string());
+
+        while let Some(parent_id) = queue.pop_front() {
+            if let Some(children) = children_by_parent.get(&parent_id) {
+                for child in children {
+                    if visited.insert(child.id.clone()) {
+                        queue.push_back(child.id.clone());
+                        if !child.done || child.status != TaskStatus::Done {
+                            descendants.push(child.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        descendants
+    }
+
+    fn enqueue_single_update_with_inflight(
         &mut self,
         task_id: &str,
         changes: Vec<TaskChange>,
         in_flight_creates: &HashSet<String>,
-    ) -> Option<TodoTask> {
+        persist: bool,
+    ) -> Option<(TodoTask, TodoTask)> {
         if changes.is_empty() {
             return None;
         }
@@ -376,6 +421,99 @@ impl LocalStore {
                 project_id,
                 changes,
             });
+        }
+        self.snapshot.pending_count = self.queue.len();
+        if persist {
+            let _ = self.save();
+        }
+        Some((current, updated))
+    }
+
+    fn maybe_schedule_next_instance(&mut self, task: &TodoTask, now: DateTime<Utc>) {
+        let day_start = self.snapshot.settings.day_start_hour.unwrap_or(4);
+        let planner = Planner::new(day_start);
+        if let Some(next) = planner.next_instance(task, now) {
+            let existing: Vec<TodoTask> = self
+                .snapshot
+                .open
+                .iter()
+                .filter(|t| t.title == next.title)
+                .cloned()
+                .collect();
+            if !planner.already_scheduled(&next, &existing) {
+                self.enqueue_create(next);
+            }
+        }
+    }
+
+    /// Marks all unfinished descendants of `parent_id` as Done.
+    pub fn complete_open_descendants_with_inflight(
+        &mut self,
+        parent_id: &str,
+        now: DateTime<Utc>,
+        in_flight_creates: &HashSet<String>,
+    ) -> Vec<TodoTask> {
+        let descendants = self.open_descendants(parent_id);
+        if descendants.is_empty() {
+            return Vec::new();
+        }
+        let mut completed = Vec::with_capacity(descendants.len());
+        for desc in descendants {
+            let changes = desc.complete_changes(now);
+            if let Some((_, updated)) =
+                self.enqueue_single_update_with_inflight(&desc.id, changes, in_flight_creates, false)
+            {
+                self.maybe_schedule_next_instance(&desc, now);
+                completed.push(updated);
+            }
+        }
+        self.snapshot.pending_count = self.queue.len();
+        let _ = self.save();
+        completed
+    }
+
+    pub fn enqueue_complete_task(&mut self, task_id: &str, now: DateTime<Utc>) -> Option<TodoTask> {
+        self.enqueue_complete_task_with_inflight(task_id, now, &HashSet::new())
+    }
+
+    /// Marks `task_id` as Done, schedules the next recurring occurrence if applicable,
+    /// and cascades completion to all unfinished descendant subtasks.
+    pub fn enqueue_complete_task_with_inflight(
+        &mut self,
+        task_id: &str,
+        now: DateTime<Utc>,
+        in_flight_creates: &HashSet<String>,
+    ) -> Option<TodoTask> {
+        let task = self
+            .snapshot
+            .open
+            .iter()
+            .chain(self.snapshot.done_today.iter())
+            .find(|t| t.id == task_id)?
+            .clone();
+        let changes = task.complete_changes(now);
+        let (_, updated) =
+            self.enqueue_single_update_with_inflight(&task.id, changes, in_flight_creates, false)?;
+        self.maybe_schedule_next_instance(&task, now);
+        self.complete_open_descendants_with_inflight(&task.id, now, in_flight_creates);
+        self.snapshot.pending_count = self.queue.len();
+        let _ = self.save();
+        Some(updated)
+    }
+
+    pub fn enqueue_update_with_inflight(
+        &mut self,
+        task_id: &str,
+        changes: Vec<TaskChange>,
+        in_flight_creates: &HashSet<String>,
+    ) -> Option<TodoTask> {
+        let (current, updated) =
+            self.enqueue_single_update_with_inflight(task_id, changes, in_flight_creates, false)?;
+        let transitioned_to_done =
+            (!current.done && updated.done) || (current.status != TaskStatus::Done && updated.status == TaskStatus::Done);
+        if transitioned_to_done {
+            let finish_time = updated.finished_at.unwrap_or_else(Utc::now);
+            self.complete_open_descendants_with_inflight(&updated.id, finish_time, in_flight_creates);
         }
         self.snapshot.pending_count = self.queue.len();
         let _ = self.save();

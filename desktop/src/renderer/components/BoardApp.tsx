@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   ArrowUpDown,
+  Bookmark,
   CalendarClock,
   ChevronDown,
   ChevronRight,
+  Columns3,
   FolderKanban,
   Globe,
   Home,
@@ -21,6 +23,24 @@ import {
 
 import { useYatdStore } from "../hooks/useYatdStore";
 import {
+  type KanbanDimension,
+  type KanbanSubGroup,
+  VALID_KANBAN_DIMENSIONS,
+} from "../lib/kanban";
+import {
+  createSavedView,
+  deleteSavedView,
+  duplicateSavedView,
+  type KanbanSavedView,
+  type KanbanViewConfig,
+  loadActiveSavedViewId,
+  loadSavedViews,
+  renameSavedView,
+  saveActiveSavedViewId,
+  saveSavedViews,
+  updateSavedViewConfig,
+} from "../lib/kanbanViews";
+import {
   buildChildMap,
   collectDescendantIds,
   collectDistinctAgents,
@@ -36,6 +56,7 @@ import {
   TaskStatusFilter,
 } from "../lib/tasks";
 import type { Project, TaskStatus, TodoTask } from "../types";
+import { KanbanView } from "./KanbanView";
 import { SettingsModal } from "./SettingsModal";
 import { TaskContextMenu } from "./TaskContextMenu";
 import { TaskInspector } from "./TaskInspector";
@@ -43,6 +64,7 @@ import { TaskRow } from "./TaskRow";
 
 type SidebarView =
   | { kind: "today" }
+  | { kind: "kanban" }
   | { kind: "global" }
   | { kind: "personal" }
   | { kind: "schedule" }
@@ -52,6 +74,47 @@ const SIDEBAR_STORAGE_KEY = "yatd.sidebarHidden";
 const DONE_TODAY_STORAGE_KEY = "yatd.doneTodayCollapsed";
 const DAILY_SORT_STORAGE_KEY = "yatd.dailySort";
 const ACTIVE_VIEW_STORAGE_KEY = "yatd.activeView";
+const KANBAN_DIMENSION_STORAGE_KEY = "yatd.kanban.dimension";
+const KANBAN_SUBGROUP_STORAGE_KEY = "yatd.kanban.subGroup";
+const KANBAN_SHOW_DONE_STORAGE_KEY = "yatd.kanban.showDone";
+const KANBAN_HIDE_EMPTY_STORAGE_KEY = "yatd.kanban.hideEmpty";
+const KANBAN_FLATTEN_SUBTASKS_STORAGE_KEY = "yatd.kanban.flattenSubtasks";
+const SIDEBAR_VIEWS_COLLAPSED_STORAGE_KEY = "yatd.sidebarViewsCollapsed";
+
+function loadStoredBool(key: string, fallback: boolean): boolean {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw === "1") return true;
+    if (raw === "0") return false;
+  } catch {
+    // Ignore storage failures
+  }
+  return fallback;
+}
+
+function loadKanbanDimension(fallback: KanbanDimension = "status"): KanbanDimension {
+  try {
+    const raw = window.localStorage.getItem(KANBAN_DIMENSION_STORAGE_KEY) as KanbanDimension | null;
+    if (raw && VALID_KANBAN_DIMENSIONS.includes(raw)) return raw;
+  } catch {
+    // Ignore storage failures
+  }
+  return fallback;
+}
+
+function loadKanbanSubGroup(
+  primary: KanbanDimension,
+  fallback: KanbanSubGroup = "none",
+): KanbanSubGroup {
+  try {
+    const raw = window.localStorage.getItem(KANBAN_SUBGROUP_STORAGE_KEY) as KanbanSubGroup | null;
+    if (raw === "none") return "none";
+    if (raw && VALID_KANBAN_DIMENSIONS.includes(raw) && raw !== primary) return raw;
+  } catch {
+    // Ignore storage failures
+  }
+  return fallback === primary ? "none" : fallback;
+}
 
 function loadSavedView(): SidebarView {
   try {
@@ -62,6 +125,7 @@ function loadSavedView(): SidebarView {
     const candidate = parsed as Partial<SidebarView> & { projectId?: unknown };
     if (
       candidate.kind === "today" ||
+      candidate.kind === "kanban" ||
       candidate.kind === "global" ||
       candidate.kind === "personal" ||
       candidate.kind === "schedule"
@@ -137,6 +201,95 @@ export function BoardApp() {
   const [showSettings, setShowSettings] = useState(false);
   const [addingProject, setAddingProject] = useState(false);
   const [newProjectName, setNewProjectName] = useState("");
+  const [savedKanbanViews, setSavedKanbanViews] = useState<KanbanSavedView[]>(() =>
+    loadSavedViews(),
+  );
+  const [activeSavedViewId, setActiveSavedViewId] = useState<string | null>(() =>
+    loadActiveSavedViewId(loadSavedViews()),
+  );
+  const [kanbanDimension, setKanbanDimension] = useState<KanbanDimension>(() =>
+    loadKanbanDimension(),
+  );
+  const [kanbanSubGroup, setKanbanSubGroup] = useState<KanbanSubGroup>(() =>
+    loadKanbanSubGroup(loadKanbanDimension()),
+  );
+  const [kanbanShowDone, setKanbanShowDone] = useState<boolean>(() =>
+    loadStoredBool(KANBAN_SHOW_DONE_STORAGE_KEY, true),
+  );
+  const [kanbanHideEmpty, setKanbanHideEmpty] = useState<boolean>(() =>
+    loadStoredBool(KANBAN_HIDE_EMPTY_STORAGE_KEY, false),
+  );
+  const [kanbanFlattenSubtasks, setKanbanFlattenSubtasks] = useState<boolean>(() =>
+    loadStoredBool(KANBAN_FLATTEN_SUBTASKS_STORAGE_KEY, false),
+  );
+  const [sidebarViewsCollapsed, setSidebarViewsCollapsed] = useState<boolean>(() =>
+    loadStoredBool(SIDEBAR_VIEWS_COLLAPSED_STORAGE_KEY, false),
+  );
+
+  useEffect(() => {
+    saveSavedViews(savedKanbanViews);
+  }, [savedKanbanViews]);
+
+  useEffect(() => {
+    saveActiveSavedViewId(activeSavedViewId);
+  }, [activeSavedViewId]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(KANBAN_DIMENSION_STORAGE_KEY, kanbanDimension);
+    } catch {
+      // Ignore storage failures
+    }
+    if (kanbanSubGroup === kanbanDimension) {
+      setKanbanSubGroup("none");
+    }
+  }, [kanbanDimension, kanbanSubGroup]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(KANBAN_SUBGROUP_STORAGE_KEY, kanbanSubGroup);
+    } catch {
+      // Ignore storage failures
+    }
+  }, [kanbanSubGroup]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(KANBAN_SHOW_DONE_STORAGE_KEY, kanbanShowDone ? "1" : "0");
+    } catch {
+      // Ignore storage failures
+    }
+  }, [kanbanShowDone]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(KANBAN_HIDE_EMPTY_STORAGE_KEY, kanbanHideEmpty ? "1" : "0");
+    } catch {
+      // Ignore storage failures
+    }
+  }, [kanbanHideEmpty]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        KANBAN_FLATTEN_SUBTASKS_STORAGE_KEY,
+        kanbanFlattenSubtasks ? "1" : "0",
+      );
+    } catch {
+      // Ignore storage failures
+    }
+  }, [kanbanFlattenSubtasks]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        SIDEBAR_VIEWS_COLLAPSED_STORAGE_KEY,
+        sidebarViewsCollapsed ? "1" : "0",
+      );
+    } catch {
+      // Ignore storage failures
+    }
+  }, [sidebarViewsCollapsed]);
 
   useEffect(() => {
     try {
@@ -171,7 +324,7 @@ export function BoardApp() {
   }, [view]);
 
   useEffect(() => {
-    if (view.kind !== "today") {
+    if (view.kind !== "today" && view.kind !== "kanban") {
       setProjectFilter("all");
     }
   }, [view.kind]);
@@ -299,7 +452,7 @@ export function BoardApp() {
 
   const hasActiveFilters =
     searchQuery.trim().length > 0 ||
-    (view.kind === "today" && projectFilter !== "all") ||
+    ((view.kind === "today" || view.kind === "kanban") && projectFilter !== "all") ||
     filter !== "all" ||
     priorityFilter !== "all" ||
     agentFilter !== "all";
@@ -337,16 +490,95 @@ export function BoardApp() {
 
   const selectedTask = allTasks.find((t) => t.id === selectedTaskId) ?? null;
 
+  const currentKanbanConfig: KanbanViewConfig = {
+    dimension: kanbanDimension,
+    subGroup: kanbanSubGroup === kanbanDimension ? "none" : kanbanSubGroup,
+    showDone: kanbanShowDone,
+    hideEmpty: kanbanHideEmpty,
+    flattenSubtasks: kanbanFlattenSubtasks,
+    searchQuery,
+    projectFilter,
+    statusFilter: filter,
+    priorityFilter,
+    agentFilter,
+    sortBy,
+  };
+
+  const applyKanbanViewConfig = (cfg: KanbanViewConfig) => {
+    setKanbanDimension(cfg.dimension);
+    setKanbanSubGroup(cfg.subGroup === cfg.dimension ? "none" : cfg.subGroup);
+    setKanbanShowDone(cfg.showDone);
+    setKanbanHideEmpty(cfg.hideEmpty);
+    setKanbanFlattenSubtasks(cfg.flattenSubtasks);
+    setSearchQuery(cfg.searchQuery);
+    setProjectFilter(
+      cfg.projectFilter !== "all" && projects.length > 0 && !projectMap.has(cfg.projectFilter)
+        ? "all"
+        : cfg.projectFilter,
+    );
+    setFilter(cfg.statusFilter);
+    setPriorityFilter(cfg.priorityFilter);
+    setAgentFilter(cfg.agentFilter);
+    setSortBy(cfg.sortBy);
+  };
+
+  const handleSelectSavedView = (sv: KanbanSavedView) => {
+    setView({ kind: "kanban" });
+    setActiveSavedViewId(sv.id);
+    applyKanbanViewConfig(sv.config);
+  };
+
+  const handleSaveNewKanbanView = (name: string) => {
+    const { views, created } = createSavedView(savedKanbanViews, name, currentKanbanConfig);
+    setSavedKanbanViews(views);
+    setActiveSavedViewId(created.id);
+  };
+
+  const handleUpdateSavedKanbanView = (id: string) => {
+    setSavedKanbanViews((prev) => updateSavedViewConfig(prev, id, currentKanbanConfig));
+  };
+
+  const handleRevertSavedKanbanView = (sv: KanbanSavedView) => {
+    applyKanbanViewConfig(sv.config);
+  };
+
+  const handleRenameSavedKanbanView = (id: string, name: string) => {
+    setSavedKanbanViews((prev) => renameSavedView(prev, id, name));
+  };
+
+  const handleDuplicateSavedKanbanView = (id: string) => {
+    const { views, duplicated } = duplicateSavedView(savedKanbanViews, id);
+    setSavedKanbanViews(views);
+    if (duplicated) {
+      setActiveSavedViewId(duplicated.id);
+      applyKanbanViewConfig(duplicated.config);
+    }
+  };
+
+  const handleDeleteSavedKanbanView = (id: string) => {
+    const next = deleteSavedView(savedKanbanViews, id);
+    setSavedKanbanViews(next);
+    if (activeSavedViewId === id) {
+      setActiveSavedViewId(next[0]?.id ?? null);
+    }
+  };
+
+  const activeSavedView = savedKanbanViews.find((v) => v.id === activeSavedViewId) ?? null;
+
   const viewTitle =
     view.kind === "today"
       ? "Today"
-      : view.kind === "global"
-        ? "Global"
-        : view.kind === "personal"
-          ? "Personal"
-          : view.kind === "schedule"
-            ? "Schedule"
-            : activeProject?.name ?? "Project";
+      : view.kind === "kanban"
+        ? activeSavedView
+          ? `Kanban · ${activeSavedView.name}`
+          : "Kanban Board"
+        : view.kind === "global"
+          ? "Global"
+          : view.kind === "personal"
+            ? "Personal"
+            : view.kind === "schedule"
+              ? "Schedule"
+              : activeProject?.name ?? "Project";
 
   const handleTaskAdd = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -360,6 +592,10 @@ export function BoardApp() {
   };
 
   const openSubtaskForm = (parentId: string) => {
+    if (view.kind === "kanban") {
+      setSelectedTaskId(parentId);
+      return;
+    }
     setSubtaskParentId(parentId);
     setSubtaskInput("");
     setSubtaskForReview(false);
@@ -696,6 +932,17 @@ export function BoardApp() {
 
           <button
             type="button"
+            className={`nav-item ${view.kind === "kanban" ? "active" : ""}`}
+            onClick={() => setView({ kind: "kanban" })}
+          >
+            <span className="nav-item-left">
+              <Columns3 size={15} /> <span>Kanban</span>
+            </span>
+            <span className="badge-count">{allRanked.length}</span>
+          </button>
+
+          <button
+            type="button"
             className={`nav-item ${view.kind === "global" ? "active" : ""}`}
             onClick={() => setView({ kind: "global" })}
           >
@@ -731,6 +978,44 @@ export function BoardApp() {
             <span className="badge-count">{timelineTasks.length}</span>
           </button>
         </nav>
+
+        {savedKanbanViews.length > 0 && (
+          <div className="sidebar-views-block">
+            <button
+              type="button"
+              className="nav-section-header nav-section-toggle"
+              aria-expanded={!sidebarViewsCollapsed}
+              onClick={() => setSidebarViewsCollapsed((v) => !v)}
+            >
+              <span className="nav-section-toggle-left">
+                {sidebarViewsCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                <span>Views</span>
+              </span>
+              <span className="badge-count">{savedKanbanViews.length}</span>
+            </button>
+
+            {!sidebarViewsCollapsed && (
+              <div className="sidebar-views-list nav-section">
+                {savedKanbanViews.map((sv) => {
+                  const active = view.kind === "kanban" && activeSavedViewId === sv.id;
+                  return (
+                    <button
+                      key={sv.id}
+                      type="button"
+                      className={`nav-item nav-item-compact ${active ? "active" : ""}`}
+                      onClick={() => handleSelectSavedView(sv)}
+                    >
+                      <span className="nav-item-left">
+                        <Bookmark size={13} />
+                        <span>{sv.name}</span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="nav-section-header">
           <span>Projects</span>
@@ -916,7 +1201,7 @@ export function BoardApp() {
           </div>
         </header>
 
-        <div className="workspace-scroll">
+        <div className={`workspace-scroll ${view.kind === "kanban" ? "workspace-kanban" : ""}`}>
           {(store.actionError || snapshot?.lastError || (!store.connection.connected && store.connection.error)) && (
             <div className="banner error">
               <span>{store.actionError ?? snapshot?.lastError ?? store.connection.error}</span>
@@ -948,7 +1233,7 @@ export function BoardApp() {
             </div>
           )}
 
-          {view.kind !== "schedule" && scopedOverdue.length > 0 && (
+          {view.kind !== "schedule" && view.kind !== "kanban" && scopedOverdue.length > 0 && (
             <div className="banner warn">
               <div className="banner-head">
                 <span>Morning Triage · {scopedOverdue.length} overdue task(s)</span>
@@ -988,7 +1273,64 @@ export function BoardApp() {
             </div>
           )}
 
-          {view.kind === "schedule" ? (
+          {view.kind === "kanban" ? (
+            <KanbanView
+              openTasks={allRanked}
+              doneToday={doneToday}
+              projects={projects}
+              projectMap={projectMap}
+              projectNameMap={projectNameMap}
+              taskMap={taskMap}
+              progressMap={progressMap}
+              childMap={childMap}
+              dayStartHour={dayStartHour}
+              selectedTaskId={selectedTaskId}
+              dimension={kanbanDimension}
+              onDimensionChange={setKanbanDimension}
+              subGroup={kanbanSubGroup}
+              onSubGroupChange={setKanbanSubGroup}
+              showDone={kanbanShowDone}
+              onShowDoneChange={setKanbanShowDone}
+              hideEmpty={kanbanHideEmpty}
+              onHideEmptyChange={setKanbanHideEmpty}
+              flattenSubtasks={kanbanFlattenSubtasks}
+              onFlattenSubtasksChange={setKanbanFlattenSubtasks}
+              savedViews={savedKanbanViews}
+              activeSavedViewId={activeSavedViewId}
+              onSelectSavedView={handleSelectSavedView}
+              onSaveNewView={handleSaveNewKanbanView}
+              onUpdateSavedView={handleUpdateSavedKanbanView}
+              onRevertSavedView={handleRevertSavedKanbanView}
+              onRenameSavedView={handleRenameSavedKanbanView}
+              onDuplicateSavedView={handleDuplicateSavedKanbanView}
+              onDeleteSavedView={handleDeleteSavedKanbanView}
+              searchQuery={searchQuery}
+              onSearchQueryChange={setSearchQuery}
+              projectFilter={projectFilter}
+              onProjectFilterChange={setProjectFilter}
+              statusFilter={filter}
+              onStatusFilterChange={setFilter}
+              priorityFilter={priorityFilter}
+              onPriorityFilterChange={setPriorityFilter}
+              agentFilter={agentFilter}
+              onAgentFilterChange={setAgentFilter}
+              sortBy={sortBy}
+              onSortByChange={setSortBy}
+              hasActiveControls={hasActiveControls}
+              onResetFilters={() => resetFilters(true)}
+              onSelectTask={(id) => setSelectedTaskId(id)}
+              onContextMenuTask={(taskId, x, y) => setContextMenu({ taskId, x, y })}
+              onToggleDone={(t) =>
+                t.done ? void store.reopenTask(t.id) : void store.completeTask(t.id)
+              }
+              onStartTask={(t) => void store.startTask(t.id)}
+              onStatusChange={handleStatusChange}
+              onUpdateTask={store.updateTask}
+              onMoveToProject={handleMoveToProject}
+              onQuickAdd={store.quickAdd}
+              onAddSubtask={(t) => setSelectedTaskId(t.id)}
+            />
+          ) : view.kind === "schedule" ? (
             <div className="column-card">
               <div className="column-head">
                 <h2>Today&apos;s Timeline</h2>
